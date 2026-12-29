@@ -1,0 +1,51 @@
+﻿<UserControl xmlns="https://github.com/avaloniaui"
+	         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:vm="using:DbMigrator.Desktop.ViewModels.Steps"
+             x:Class="DbMigrator.Desktop.Views.Steps.Step4ProgrammablesView"
+             x:DataType="vm:Step4ProgrammablesViewModel">
+
+	<Grid ColumnDefinitions="*,12,*">
+		<Grid Grid.Column="0" RowDefinitions="Auto,Auto,*">
+			<Grid Grid.Row="0" ColumnDefinitions="*,Auto,Auto" Margin="0,0,0,6">
+				<TextBlock Grid.Column="0" Text="Объекты (серые выгружаются в .SQL файл):" VerticalAlignment="Center" Foreground="#A0A0A0" />
+				<Button Grid.Column="1" Content="Выбрать авто" Command="{Binding SelectAllAutoProgrammablesCommand}" Margin="0,0,4,0" />
+				<Button Grid.Column="2" Content="Снять" Command="{Binding DeselectAllProgrammablesCommand}" />
+			</Grid>
+
+			<Border Grid.Row="1" Background="#252526" Padding="10,6" CornerRadius="4" Margin="0,0,0,6">
+				<Grid ColumnDefinitions="36,150,*,150">
+					<TextBlock Grid.Column="0" Text="✓" FontWeight="Bold" Foreground="White"/>
+					<TextBlock Grid.Column="1" Text="Тип" FontWeight="Bold" Foreground="White"/>
+					<TextBlock Grid.Column="2" Text="Имя объекта" FontWeight="Bold" Foreground="White"/>
+					<TextBlock Grid.Column="3" Text="Статус" FontWeight="Bold" Foreground="White"/>
+				</Grid>
+			</Border>
+
+			<ListBox Grid.Row="2" ItemsSource="{Binding ProgrammableItems}" SelectedItem="{Binding SelectedProgrammableItem}" BorderThickness="1" CornerRadius="4">
+				<ListBox.ItemTemplate>
+					<DataTemplate x:DataType="vm:ProgrammableSelectionItem">
+						<Grid ColumnDefinitions="36,150,*,150" Margin="2" Opacity="{Binding ItemOpacity}">
+							<CheckBox Grid.Column="0" IsChecked="{Binding IsSelected}" IsEnabled="{Binding CanAutoConvert}" VerticalAlignment="Center" />
+							<TextBlock Grid.Column="1" Text="{Binding ObjectType}" VerticalAlignment="Center" FontSize="12" Margin="0,0,8,0" TextTrimming="CharacterEllipsis" />
+							<TextBlock Grid.Column="2" Text="{Binding OriginalName}" FontWeight="SemiBold" VerticalAlignment="Center" Margin="0,0,8,0" TextTrimming="CharacterEllipsis" />
+							<Border Grid.Column="3" Background="{Binding StatusColor}" CornerRadius="4" Padding="6,2" HorizontalAlignment="Left" VerticalAlignment="Center">
+								<TextBlock Text="{Binding StatusBadge}" Foreground="White" FontSize="11" />
+							</Border>
+						</Grid>
+					</DataTemplate>
+				</ListBox.ItemTemplate>
+			</ListBox>
+		</Grid>
+
+		<Grid Grid.Column="2" RowDefinitions="Auto,Auto,*">
+			<TextBlock Grid.Row="0" Text="Сконвертированный код PostgreSQL (PL/pgSQL):" FontWeight="Bold" Margin="0,0,0,4" />
+			<TextBlock Grid.Row="1" Text="{Binding SelectedProgrammableItem.WarningText, FallbackValue=''}" Foreground="#FFB74D" TextWrapping="Wrap" Margin="0,0,0,6" />
+			<TextBox Grid.Row="2"
+					 Text="{Binding SelectedProgrammableSqlPreview}"
+					 IsReadOnly="True"
+					 AcceptsReturn="True"
+					 FontFamily="Consolas, Monospace"
+					 FontSize="13" />
+		</Grid>
+	</Grid>
+</UserControl>

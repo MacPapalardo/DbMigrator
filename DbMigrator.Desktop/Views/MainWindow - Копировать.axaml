@@ -1,0 +1,386 @@
+<Window xmlns="https://github.com/avaloniaui"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:vm="using:DbMigrator.Desktop.ViewModels"
+        xmlns:models="using:DbMigrator.Core.Models"
+        xmlns:d="http://schemas.microsoft.com/expression/blend/2008"
+        xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
+        mc:Ignorable="d" d:DesignWidth="800" d:DesignHeight="450"
+        x:Class="DbMigrator.Desktop.Views.MainWindow"
+        x:DataType="vm:MainViewModel"
+        Title="DbMigrator — Мастер миграции баз данных"
+        Width="1220" Height="760"
+        WindowStartupLocation="CenterScreen"
+        ExtendClientAreaToDecorationsHint="True"
+        ExtendClientAreaChromeHints="NoChrome"
+        ExtendClientAreaTitleBarHeightHint="-1">
+
+	<Design.DataContext>
+		<vm:MainViewModel />
+	</Design.DataContext>
+
+	<Border BorderBrush="#3A3A3A" BorderThickness="1">
+		<Grid RowDefinitions="Auto,*,Auto,Auto">
+
+			<!-- Кастомная шапка окна -->
+			<Border Grid.Row="0" Background="#181818" Padding="18,10" PointerPressed="TitleBar_PointerPressed">
+				<Grid ColumnDefinitions="*,Auto,Auto">
+					<StackPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center" Spacing="12">
+						<TextBlock Text="DbMigrator" FontWeight="Bold" Foreground="#4FC3F7" FontSize="15" />
+						<TextBlock Text="|" Foreground="#555555" />
+						<TextBlock Text="{Binding StepTitle}" FontSize="15" FontWeight="SemiBold" Foreground="White" />
+					</StackPanel>
+
+					<TextBlock Grid.Column="1" Text="{Binding DirectionHeader}" VerticalAlignment="Center" Foreground="#A0A0A0" Margin="0,0,20,0" />
+
+					<StackPanel Grid.Column="2" Orientation="Horizontal" Spacing="4">
+						<Button Content="—" Click="MinimizeButton_Click" Width="34" Height="28" HorizontalContentAlignment="Center" VerticalContentAlignment="Center" Background="Transparent" />
+						<Button Content="☐" Click="MaximizeRestoreButton_Click" Width="34" Height="28" HorizontalContentAlignment="Center" VerticalContentAlignment="Center" Background="Transparent" />
+						<Button Content="✕" Click="CloseButton_Click" Width="34" Height="28" HorizontalContentAlignment="Center" VerticalContentAlignment="Center" Background="Transparent" />
+					</StackPanel>
+				</Grid>
+			</Border>
+
+			<!-- Рабочая область -->
+			<Grid Grid.Row="1" Margin="20,16,20,0">
+
+				<!-- ==================== ШАГ 1: ПОДКЛЮЧЕНИЯ ==================== -->
+				<Grid ColumnDefinitions="*,24,*" IsVisible="{Binding IsStep1}">
+
+					<!-- Источник -->
+					<Border Grid.Column="0" BorderBrush="#444444" BorderThickness="1" CornerRadius="6" Padding="16">
+						<StackPanel Spacing="10">
+							<Grid ColumnDefinitions="*,Auto">
+								<TextBlock Grid.Column="0" Text="1. База данных ИСТОЧНИК" FontSize="15" FontWeight="Bold" VerticalAlignment="Center" />
+								<CheckBox Grid.Column="1" IsChecked="{Binding SrcUseRawString}" Content="Строка подключения" />
+							</Grid>
+
+							<TextBlock Text="Тип СУБД:" />
+							<ComboBox ItemsSource="{Binding AvailableEngines}" SelectedItem="{Binding SelectedSourceEngine}" HorizontalAlignment="Stretch" />
+
+							<StackPanel IsVisible="{Binding SrcUseRawString}" Spacing="6">
+								<TextBlock Text="Строка подключения (Connection String):" />
+								<TextBox Text="{Binding SrcRawConnectionString}" AcceptsReturn="True" TextWrapping="Wrap" Height="140" FontFamily="Consolas, Monospace" />
+							</StackPanel>
+
+							<StackPanel IsVisible="{Binding IsSrcFieldsMode}" Spacing="10">
+								<Grid ColumnDefinitions="*,12,140">
+									<StackPanel Grid.Column="0">
+										<TextBlock Text="Сервер / Хост:" Margin="0,0,0,4"/>
+										<TextBox Text="{Binding SrcHost}" Watermark="localhost или IP" />
+									</StackPanel>
+									<StackPanel Grid.Column="2">
+										<TextBlock Text="Порт:" Margin="0,0,0,4"/>
+										<NumericUpDown Value="{Binding SrcPort}" Minimum="1" Maximum="65535" ShowButtonSpinner="False" />
+									</StackPanel>
+								</Grid>
+
+								<StackPanel IsVisible="{Binding IsSrcStandardDb}" Spacing="4">
+									<TextBlock Text="Имя базы данных:" />
+									<TextBox Text="{Binding SrcDatabase}" Watermark="Например: ProductionDb" />
+								</StackPanel>
+
+								<StackPanel IsVisible="{Binding IsSrcOracle}" Spacing="4">
+									<TextBlock Text="Service Name / SID:" />
+									<TextBox Text="{Binding SrcServiceName}" Watermark="ORCL" />
+								</StackPanel>
+
+								<CheckBox IsVisible="{Binding IsSrcMsSql}" IsChecked="{Binding SrcWindowsAuth}" Content="Windows-аутентификация (Trusted Connection)" />
+
+								<StackPanel IsVisible="{Binding IsSrcCredentialsVisible}" Spacing="8">
+									<TextBlock Text="Имя пользователя (Login):" />
+									<TextBox Text="{Binding SrcUsername}" />
+
+									<TextBlock Text="Пароль:" />
+									<TextBox Text="{Binding SrcPassword}" PasswordChar="*" />
+								</StackPanel>
+							</StackPanel>
+						</StackPanel>
+					</Border>
+
+					<!-- Приемник -->
+					<Border Grid.Column="2" BorderBrush="#444444" BorderThickness="1" CornerRadius="6" Padding="16">
+						<StackPanel Spacing="10">
+							<Grid ColumnDefinitions="*,Auto">
+								<TextBlock Grid.Column="0" Text="2. База данных ПРИЕМНИК" FontSize="15" FontWeight="Bold" VerticalAlignment="Center" />
+								<CheckBox Grid.Column="1" IsChecked="{Binding DstUseRawString}" Content="Строка подключения" />
+							</Grid>
+
+							<TextBlock Text="Тип СУБД:" />
+							<ComboBox ItemsSource="{Binding AvailableEngines}" SelectedItem="{Binding SelectedTargetEngine}" HorizontalAlignment="Stretch" />
+
+							<StackPanel IsVisible="{Binding DstUseRawString}" Spacing="6">
+								<TextBlock Text="Строка подключения (Connection String):" />
+								<TextBox Text="{Binding DstRawConnectionString}" AcceptsReturn="True" TextWrapping="Wrap" Height="140" FontFamily="Consolas, Monospace" />
+							</StackPanel>
+
+							<StackPanel IsVisible="{Binding IsDstFieldsMode}" Spacing="10">
+								<Grid ColumnDefinitions="*,12,140">
+									<StackPanel Grid.Column="0">
+										<TextBlock Text="Сервер / Хост:" Margin="0,0,0,4"/>
+										<TextBox Text="{Binding DstHost}" Watermark="localhost или IP" />
+									</StackPanel>
+									<StackPanel Grid.Column="2">
+										<TextBlock Text="Порт:" Margin="0,0,0,4"/>
+										<NumericUpDown Value="{Binding DstPort}" Minimum="1" Maximum="65535" ShowButtonSpinner="False" />
+									</StackPanel>
+								</Grid>
+
+								<StackPanel IsVisible="{Binding IsDstStandardDb}" Spacing="4">
+									<TextBlock Text="Целевая база данных:" />
+									<TextBox Text="{Binding DstDatabase}" Watermark="Например: target_db" />
+								</StackPanel>
+
+								<StackPanel IsVisible="{Binding IsDstOracle}" Spacing="4">
+									<TextBlock Text="Service Name / SID:" />
+									<TextBox Text="{Binding DstServiceName}" Watermark="ORCL" />
+								</StackPanel>
+
+								<CheckBox IsVisible="{Binding IsDstMsSql}" IsChecked="{Binding DstWindowsAuth}" Content="Windows-аутентификация (Trusted Connection)" />
+
+								<StackPanel IsVisible="{Binding IsDstCredentialsVisible}" Spacing="8">
+									<TextBlock Text="Имя пользователя (Login):" />
+									<TextBox Text="{Binding DstUsername}" />
+
+									<TextBlock Text="Пароль:" />
+									<TextBox Text="{Binding DstPassword}" PasswordChar="*" />
+								</StackPanel>
+							</StackPanel>
+
+							<Button Content="Проверить соединения и загрузить схему  ➔"
+									Command="{Binding ConnectAndLoadSchemaCommand}"
+									IsEnabled="{Binding !IsBusy}"
+									HorizontalAlignment="Stretch"
+									HorizontalContentAlignment="Center"
+									Padding="12,10"
+									Margin="0,12,0,0"
+									FontWeight="Bold" />
+						</StackPanel>
+					</Border>
+				</Grid>
+				<!-- ==================== ШАГ 2: ОБЗОР СТРУКТУРЫ ==================== -->
+				<Grid RowDefinitions="Auto,Auto,*" IsVisible="{Binding IsStep2}">
+					<Border Grid.Row="0" Background="#1B3B2B" Padding="12" CornerRadius="6" Margin="0,0,0,12">
+						<TextBlock Text="{Binding ConnectionSummaryText}" Foreground="#A5D6A7" FontWeight="SemiBold" />
+					</Border>
+
+					<Grid Grid.Row="1" ColumnDefinitions="*,12,*,12,*,12,*,12,*" Margin="0,0,0,16">
+						<Border Grid.Column="0" BorderBrush="#444" BorderThickness="1" CornerRadius="6" Padding="12">
+							<StackPanel>
+								<TextBlock Text="Таблиц" Foreground="#A0A0A0" />
+								<TextBlock Text="{Binding TotalTablesCount}" FontSize="22" FontWeight="Bold" />
+							</StackPanel>
+						</Border>
+						<Border Grid.Column="2" BorderBrush="#444" BorderThickness="1" CornerRadius="6" Padding="12">
+							<StackPanel>
+								<TextBlock Text="Всего строк (прибл.)" Foreground="#A0A0A0" />
+								<TextBlock Text="{Binding TotalRowsEstimate, StringFormat=\{0:N0\}}" FontSize="22" FontWeight="Bold" />
+							</StackPanel>
+						</Border>
+						<Border Grid.Column="4" BorderBrush="#444" BorderThickness="1" CornerRadius="6" Padding="12">
+							<StackPanel>
+								<TextBlock Text="Представлений (Views)" Foreground="#A0A0A0" />
+								<TextBlock Text="{Binding ViewsCount}" FontSize="22" FontWeight="Bold" />
+							</StackPanel>
+						</Border>
+						<Border Grid.Column="6" BorderBrush="#444" BorderThickness="1" CornerRadius="6" Padding="12">
+							<StackPanel>
+								<TextBlock Text="Хранимых процедур" Foreground="#A0A0A0" />
+								<TextBlock Text="{Binding ProceduresCount}" FontSize="22" FontWeight="Bold" />
+							</StackPanel>
+						</Border>
+						<Border Grid.Column="8" BorderBrush="#444" BorderThickness="1" CornerRadius="6" Padding="12">
+							<StackPanel>
+								<TextBlock Text="Триггеров" Foreground="#A0A0A0" />
+								<TextBlock Text="{Binding TriggersCount}" FontSize="22" FontWeight="Bold" />
+							</StackPanel>
+						</Border>
+					</Grid>
+
+					<Grid Grid.Row="2" RowDefinitions="Auto,*">
+						<Border Grid.Row="0" Background="#252526" Padding="10,6" CornerRadius="4" Margin="0,0,0,6">
+							<Grid ColumnDefinitions="120,*,140,100,100">
+								<TextBlock Grid.Column="0" Text="Схема" FontWeight="Bold" Foreground="White"/>
+								<TextBlock Grid.Column="1" Text="Таблица" FontWeight="Bold" Foreground="White"/>
+								<TextBlock Grid.Column="2" Text="Строк (прибл.)" FontWeight="Bold" Foreground="White"/>
+								<TextBlock Grid.Column="3" Text="Колонок" FontWeight="Bold" Foreground="White"/>
+								<TextBlock Grid.Column="4" Text="Индексов" FontWeight="Bold" Foreground="White"/>
+							</Grid>
+						</Border>
+
+						<ListBox Grid.Row="1" ItemsSource="{Binding FilteredTables}" BorderThickness="1" CornerRadius="4">
+							<ListBox.ItemTemplate>
+								<DataTemplate x:DataType="vm:TableSelectionItem">
+									<Grid ColumnDefinitions="120,*,140,100,100" Margin="2">
+										<TextBlock Grid.Column="0" Text="{Binding SchemaName}" />
+										<TextBlock Grid.Column="1" Text="{Binding TableName}" FontWeight="SemiBold" />
+										<TextBlock Grid.Column="2" Text="{Binding EstimatedRowCount, StringFormat=\{0:N0\}}" />
+										<TextBlock Grid.Column="3" Text="{Binding ColumnsCount}" />
+										<TextBlock Grid.Column="4" Text="{Binding IndexesCount}" />
+									</Grid>
+								</DataTemplate>
+							</ListBox.ItemTemplate>
+						</ListBox>
+					</Grid>
+				</Grid>
+
+				<!-- ==================== ШАГ 3: ВЫБОР ТАБЛИЦ И ОПЦИЙ ==================== -->
+				<Grid RowDefinitions="Auto,*" IsVisible="{Binding IsStep3}">
+
+					<Border Grid.Row="0" BorderBrush="#444" BorderThickness="1" CornerRadius="6" Padding="12" Margin="0,0,0,12">
+						<WrapPanel Orientation="Horizontal">
+							<CheckBox IsChecked="{Binding SchemaOnly}"
+									  Content="Переносить только структуру (без данных)"
+									  FontWeight="Bold"
+									  Margin="0,0,24,0" />
+							<CheckBox IsChecked="{Binding UseSnakeCase}"
+									  Content="Имена в snake_case"
+									  Margin="0,0,24,0" />
+							<CheckBox IsChecked="{Binding DropTablesIfExists}"
+									  Content="Пересоздавать таблицы (DROP TABLE)"
+									  Margin="0,0,24,0" />
+							<StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+								<TextBlock Text="Потоков:" VerticalAlignment="Center" Margin="0,0,8,0"/>
+								<NumericUpDown Value="{Binding ParallelThreads}" Minimum="1" Maximum="8" Width="110" />
+							</StackPanel>
+						</WrapPanel>
+					</Border>
+
+					<Grid Grid.Row="1" ColumnDefinitions="*,12,*">
+						<Grid Grid.Column="0" RowDefinitions="Auto,Auto,*">
+							<Grid Grid.Row="0" ColumnDefinitions="*,Auto,Auto" Margin="0,0,0,6">
+								<TextBox Grid.Column="0" Text="{Binding TableSearchFilter}" Watermark="Фильтр таблиц..." Margin="0,0,6,0" />
+								<Button Grid.Column="1" Content="Выбрать все" Command="{Binding SelectAllTablesCommand}" Margin="0,0,4,0" />
+								<Button Grid.Column="2" Content="Снять" Command="{Binding DeselectAllTablesCommand}" />
+							</Grid>
+
+							<Border Grid.Row="1" Background="#252526" Padding="10,6" CornerRadius="4" Margin="0,0,0,6">
+								<Grid ColumnDefinitions="36,80,*,100">
+									<TextBlock Grid.Column="0" Text="✓" FontWeight="Bold" Foreground="White"/>
+									<TextBlock Grid.Column="1" Text="Схема" FontWeight="Bold" Foreground="White"/>
+									<TextBlock Grid.Column="2" Text="Таблица" FontWeight="Bold" Foreground="White"/>
+									<TextBlock Grid.Column="3" Text="Строк" FontWeight="Bold" Foreground="White"/>
+								</Grid>
+							</Border>
+
+							<ListBox Grid.Row="2" ItemsSource="{Binding FilteredTables}" SelectedItem="{Binding SelectedTableItem}" BorderThickness="1" CornerRadius="4">
+								<ListBox.ItemTemplate>
+									<DataTemplate x:DataType="vm:TableSelectionItem">
+										<Grid ColumnDefinitions="36,80,*,100" Margin="2">
+											<CheckBox Grid.Column="0" IsChecked="{Binding IsSelected}" VerticalAlignment="Center" />
+											<TextBlock Grid.Column="1" Text="{Binding SchemaName}" VerticalAlignment="Center" />
+											<TextBlock Grid.Column="2" Text="{Binding TableName}" FontWeight="SemiBold" VerticalAlignment="Center" />
+											<TextBlock Grid.Column="3" Text="{Binding EstimatedRowCount, StringFormat=\{0:N0\}}" VerticalAlignment="Center" />
+										</Grid>
+									</DataTemplate>
+								</ListBox.ItemTemplate>
+							</ListBox>
+						</Grid>
+
+						<Grid Grid.Column="2" RowDefinitions="Auto,*">
+							<TextBlock Grid.Row="0" Text="Предпросмотр DDL выбранной таблицы (PostgreSQL):" FontWeight="Bold" Margin="0,0,0,6" />
+							<TextBox Grid.Row="1"
+									 Text="{Binding SelectedTableDdlPreview}"
+									 IsReadOnly="True"
+									 AcceptsReturn="True"
+									 FontFamily="Consolas, Monospace"
+									 FontSize="13" />
+						</Grid>
+					</Grid>
+				</Grid>
+				<!-- ==================== ШАГ 4: VIEWS, ПРОЦЕДУРЫ И ТРИГГЕРЫ ==================== -->
+				<Grid ColumnDefinitions="*,12,*" IsVisible="{Binding IsStep4}">
+					<Grid Grid.Column="0" RowDefinitions="Auto,Auto,*">
+						<Grid Grid.Row="0" ColumnDefinitions="*,Auto,Auto" Margin="0,0,0,6">
+							<TextBlock Grid.Column="0" Text="Объекты (серые выгружаются в .SQL файл):" VerticalAlignment="Center" Foreground="#A0A0A0" />
+							<Button Grid.Column="1" Content="Выбрать авто" Command="{Binding SelectAllAutoProgrammablesCommand}" Margin="0,0,4,0" />
+							<Button Grid.Column="2" Content="Снять" Command="{Binding DeselectAllProgrammablesCommand}" />
+						</Grid>
+
+						<Border Grid.Row="1" Background="#252526" Padding="10,6" CornerRadius="4" Margin="0,0,0,6">
+							<Grid ColumnDefinitions="36,90,*,150">
+								<TextBlock Grid.Column="0" Text="✓" FontWeight="Bold" Foreground="White"/>
+								<TextBlock Grid.Column="1" Text="Тип" FontWeight="Bold" Foreground="White"/>
+								<TextBlock Grid.Column="2" Text="Имя объекта" FontWeight="Bold" Foreground="White"/>
+								<TextBlock Grid.Column="3" Text="Статус" FontWeight="Bold" Foreground="White"/>
+							</Grid>
+						</Border>
+
+						<ListBox Grid.Row="2" ItemsSource="{Binding ProgrammableItems}" SelectedItem="{Binding SelectedProgrammableItem}" BorderThickness="1" CornerRadius="4">
+							<ListBox.ItemTemplate>
+								<DataTemplate x:DataType="vm:ProgrammableSelectionItem">
+									<Grid ColumnDefinitions="36,90,*,150" Margin="2" Opacity="{Binding ItemOpacity}">
+										<CheckBox Grid.Column="0" IsChecked="{Binding IsSelected}" IsEnabled="{Binding CanAutoConvert}" VerticalAlignment="Center" />
+										<TextBlock Grid.Column="1" Text="{Binding ObjectType}" VerticalAlignment="Center" FontSize="12" />
+										<TextBlock Grid.Column="2" Text="{Binding OriginalName}" FontWeight="SemiBold" VerticalAlignment="Center" />
+										<Border Grid.Column="3" Background="{Binding StatusColor}" CornerRadius="4" Padding="6,2" HorizontalAlignment="Left" VerticalAlignment="Center">
+											<TextBlock Text="{Binding StatusBadge}" Foreground="White" FontSize="11" />
+										</Border>
+									</Grid>
+								</DataTemplate>
+							</ListBox.ItemTemplate>
+						</ListBox>
+					</Grid>
+
+					<Grid Grid.Column="2" RowDefinitions="Auto,Auto,*">
+						<TextBlock Grid.Row="0" Text="Сконвертированный код PostgreSQL (PL/pgSQL):" FontWeight="Bold" Margin="0,0,0,4" />
+						<TextBlock Grid.Row="1" Text="{Binding SelectedProgrammableItem.WarningText, FallbackValue=''}" Foreground="#FFB74D" TextWrapping="Wrap" Margin="0,0,0,6" />
+						<TextBox Grid.Row="2"
+								 Text="{Binding SelectedProgrammableSqlPreview}"
+								 IsReadOnly="True"
+								 AcceptsReturn="True"
+								 FontFamily="Consolas, Monospace"
+								 FontSize="13" />
+					</Grid>
+				</Grid>
+
+				<!-- ==================== ШАГ 5: СВОДКА И ЗАПУСК ==================== -->
+				<Grid RowDefinitions="Auto,Auto,Auto,*" IsVisible="{Binding IsStep5}">
+					<Border Grid.Row="0" BorderBrush="#444" BorderThickness="1" CornerRadius="6" Padding="14" Margin="0,0,0,12">
+						<StackPanel Spacing="6">
+							<TextBlock Text="Проверьте параметры перед запуском:" FontSize="15" FontWeight="Bold" />
+							<TextBlock Text="{Binding FinalSummaryText}" LineHeight="22" />
+						</StackPanel>
+					</Border>
+
+					<StackPanel Grid.Row="1" Orientation="Horizontal" Spacing="10" Margin="0,0,0,12">
+						<Button Content="▶  ЗАПУСТИТЬ МИГРАЦИЮ"
+								Command="{Binding StartMigrationCommand}"
+								IsEnabled="{Binding CanStartMigration}"
+								Padding="18,10"
+								FontWeight="Bold" />
+						<Button Content="Остановить"
+								Command="{Binding CancelMigrationCommand}"
+								IsEnabled="{Binding IsBusy}"
+								Padding="14,10" />
+						<Button Content="📂 Открыть папку с .SQL отчетом"
+								Command="{Binding OpenExportFolderCommand}"
+								IsVisible="{Binding HasExportedManualSql}"
+								Padding="14,10" />
+						<Button Content="↻  В начало (Новая миграция)"
+								Command="{Binding ResetToStartCommand}"
+								IsVisible="{Binding IsMigrationCompleted}"
+								Padding="14,10" />
+					</StackPanel>
+
+					<ProgressBar Grid.Row="2" Minimum="0" Maximum="100" Value="{Binding ProgressPercent}" Height="10" Margin="0,0,0,12" />
+
+					<Grid Grid.Row="3" RowDefinitions="Auto,*">
+						<TextBlock Grid.Row="0" Text="Журнал выполнения:" FontWeight="Bold" Margin="0,0,0,6" />
+						<ListBox Grid.Row="1" ItemsSource="{Binding MigrationLogs}" BorderThickness="1" CornerRadius="4" FontFamily="Consolas, Monospace" FontSize="12" />
+					</Grid>
+				</Grid>
+
+			</Grid>
+
+			<!-- Нижняя панель навигации Мастера -->
+			<Grid Grid.Row="2" ColumnDefinitions="Auto,*,Auto" Margin="20,16,20,8">
+				<Button Grid.Column="0" Content="⬅  Назад" Command="{Binding GoBackCommand}" IsEnabled="{Binding CanGoBack}" Padding="16,8" />
+				<Button Grid.Column="2" Content="Далее  ➔" Command="{Binding GoNextCommand}" IsEnabled="{Binding CanGoNext}" Padding="16,8" FontWeight="SemiBold" />
+			</Grid>
+
+			<!-- Статус-бар -->
+			<TextBlock Grid.Row="3" Text="{Binding StatusMessage}" Foreground="#A0A0A0" TextWrapping="Wrap" Margin="20,0,20,14" />
+
+		</Grid>
+	</Border>
+</Window>

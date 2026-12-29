@@ -1,0 +1,72 @@
+﻿<UserControl xmlns="https://github.com/avaloniaui"
+	         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:vm="using:DbMigrator.Desktop.ViewModels.Steps"
+             xmlns:models="using:DbMigrator.Core.Models"
+             x:Class="DbMigrator.Desktop.Views.Steps.Step2OverviewView"
+             x:DataType="vm:Step2OverviewViewModel">
+
+	<Grid RowDefinitions="Auto,Auto,*">
+		<Border Grid.Row="0" Background="#1B3B2B" Padding="12" CornerRadius="6" Margin="0,0,0,12">
+			<TextBlock Text="{Binding ConnectionSummaryText}" Foreground="#A5D6A7" FontWeight="SemiBold" />
+		</Border>
+
+		<Grid Grid.Row="1" ColumnDefinitions="*,12,*,12,*,12,*,12,*" Margin="0,0,0,16">
+			<Border Grid.Column="0" BorderBrush="#444" BorderThickness="1" CornerRadius="6" Padding="12">
+				<StackPanel>
+					<TextBlock Text="Таблиц" Foreground="#A0A0A0" />
+					<TextBlock Text="{Binding TotalTablesCount}" FontSize="22" FontWeight="Bold" />
+				</StackPanel>
+			</Border>
+			<Border Grid.Column="2" BorderBrush="#444" BorderThickness="1" CornerRadius="6" Padding="12">
+				<StackPanel>
+					<TextBlock Text="Всего строк (прибл.)" Foreground="#A0A0A0" />
+					<TextBlock Text="{Binding TotalRowsEstimate, StringFormat=\{0:N0\}}" FontSize="22" FontWeight="Bold" />
+				</StackPanel>
+			</Border>
+			<Border Grid.Column="4" BorderBrush="#444" BorderThickness="1" CornerRadius="6" Padding="12">
+				<StackPanel>
+					<TextBlock Text="Представлений (Views)" Foreground="#A0A0A0" />
+					<TextBlock Text="{Binding ViewsCount}" FontSize="22" FontWeight="Bold" />
+				</StackPanel>
+			</Border>
+			<Border Grid.Column="6" BorderBrush="#444" BorderThickness="1" CornerRadius="6" Padding="12">
+				<StackPanel>
+					<TextBlock Text="Хранимых процедур" Foreground="#A0A0A0" />
+					<TextBlock Text="{Binding ProceduresCount}" FontSize="22" FontWeight="Bold" />
+				</StackPanel>
+			</Border>
+			<Border Grid.Column="8" BorderBrush="#444" BorderThickness="1" CornerRadius="6" Padding="12">
+				<StackPanel>
+					<TextBlock Text="Триггеров" Foreground="#A0A0A0" />
+					<TextBlock Text="{Binding TriggersCount}" FontSize="22" FontWeight="Bold" />
+				</StackPanel>
+			</Border>
+		</Grid>
+
+		<Grid Grid.Row="2" RowDefinitions="Auto,*">
+			<Border Grid.Row="0" Background="#252526" Padding="10,6" CornerRadius="4" Margin="0,0,0,6">
+				<Grid ColumnDefinitions="120,*,140,100,100">
+					<TextBlock Grid.Column="0" Text="Схема" FontWeight="Bold" Foreground="White"/>
+					<TextBlock Grid.Column="1" Text="Таблица" FontWeight="Bold" Foreground="White"/>
+					<TextBlock Grid.Column="2" Text="Строк (прибл.)" FontWeight="Bold" Foreground="White"/>
+					<TextBlock Grid.Column="3" Text="Колонок" FontWeight="Bold" Foreground="White"/>
+					<TextBlock Grid.Column="4" Text="Индексов" FontWeight="Bold" Foreground="White"/>
+				</Grid>
+			</Border>
+
+			<ListBox Grid.Row="1" ItemsSource="{Binding Tables}" BorderThickness="1" CornerRadius="4">
+				<ListBox.ItemTemplate>
+					<DataTemplate x:DataType="models:TableMetadata">
+						<Grid ColumnDefinitions="120,*,140,100,100" Margin="2">
+							<TextBlock Grid.Column="0" Text="{Binding SchemaName}" />
+							<TextBlock Grid.Column="1" Text="{Binding TableName}" FontWeight="SemiBold" />
+							<TextBlock Grid.Column="2" Text="{Binding EstimatedRowCount, StringFormat=\{0:N0\}}" />
+							<TextBlock Grid.Column="3" Text="{Binding Columns.Count}" />
+							<TextBlock Grid.Column="4" Text="{Binding Indexes.Count}" />
+						</Grid>
+					</DataTemplate>
+				</ListBox.ItemTemplate>
+			</ListBox>
+		</Grid>
+	</Grid>
+</UserControl>

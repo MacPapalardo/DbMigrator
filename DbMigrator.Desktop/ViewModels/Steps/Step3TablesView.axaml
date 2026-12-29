@@ -1,0 +1,70 @@
+﻿<UserControl xmlns="https://github.com/avaloniaui"
+	         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:vm="using:DbMigrator.Desktop.ViewModels.Steps"
+             x:Class="DbMigrator.Desktop.Views.Steps.Step3TablesView"
+             x:DataType="vm:Step3TablesViewModel">
+
+	<Grid RowDefinitions="Auto,*">
+
+		<Border Grid.Row="0" BorderBrush="#444" BorderThickness="1" CornerRadius="6" Padding="12" Margin="0,0,0,12">
+			<WrapPanel Orientation="Horizontal">
+				<CheckBox IsChecked="{Binding SchemaOnly}"
+						  Content="Переносить только структуру (без данных)"
+						  FontWeight="Bold"
+						  Margin="0,0,24,0" />
+				<CheckBox IsChecked="{Binding UseSnakeCase}"
+						  Content="Имена в snake_case"
+						  Margin="0,0,24,0" />
+				<CheckBox IsChecked="{Binding DropTablesIfExists}"
+						  Content="Пересоздавать таблицы (DROP TABLE)"
+						  Margin="0,0,24,0" />
+				<StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+					<TextBlock Text="Потоков:" VerticalAlignment="Center" Margin="0,0,8,0"/>
+					<NumericUpDown Value="{Binding ParallelThreads}" Minimum="1" Maximum="8" Width="110" />
+				</StackPanel>
+			</WrapPanel>
+		</Border>
+
+		<Grid Grid.Row="1" ColumnDefinitions="*,12,*">
+			<Grid Grid.Column="0" RowDefinitions="Auto,Auto,*">
+				<Grid Grid.Row="0" ColumnDefinitions="*,Auto,Auto" Margin="0,0,0,6">
+					<TextBox Grid.Column="0" Text="{Binding TableSearchFilter}" Watermark="Фильтр таблиц..." Margin="0,0,6,0" />
+					<Button Grid.Column="1" Content="Выбрать все" Command="{Binding SelectAllTablesCommand}" Margin="0,0,4,0" />
+					<Button Grid.Column="2" Content="Снять" Command="{Binding DeselectAllTablesCommand}" />
+				</Grid>
+
+				<Border Grid.Row="1" Background="#252526" Padding="10,6" CornerRadius="4" Margin="0,0,0,6">
+					<Grid ColumnDefinitions="36,80,*,100">
+						<TextBlock Grid.Column="0" Text="✓" FontWeight="Bold" Foreground="White"/>
+						<TextBlock Grid.Column="1" Text="Схема" FontWeight="Bold" Foreground="White"/>
+						<TextBlock Grid.Column="2" Text="Таблица" FontWeight="Bold" Foreground="White"/>
+						<TextBlock Grid.Column="3" Text="Строк" FontWeight="Bold" Foreground="White"/>
+					</Grid>
+				</Border>
+
+				<ListBox Grid.Row="2" ItemsSource="{Binding FilteredTables}" SelectedItem="{Binding SelectedTableItem}" BorderThickness="1" CornerRadius="4">
+					<ListBox.ItemTemplate>
+						<DataTemplate x:DataType="vm:TableSelectionItem">
+							<Grid ColumnDefinitions="36,80,*,100" Margin="2">
+								<CheckBox Grid.Column="0" IsChecked="{Binding IsSelected}" VerticalAlignment="Center" />
+								<TextBlock Grid.Column="1" Text="{Binding SchemaName}" VerticalAlignment="Center" />
+								<TextBlock Grid.Column="2" Text="{Binding TableName}" FontWeight="SemiBold" VerticalAlignment="Center" />
+								<TextBlock Grid.Column="3" Text="{Binding EstimatedRowCount, StringFormat=\{0:N0\}}" VerticalAlignment="Center" />
+							</Grid>
+						</DataTemplate>
+					</ListBox.ItemTemplate>
+				</ListBox>
+			</Grid>
+
+			<Grid Grid.Column="2" RowDefinitions="Auto,*">
+				<TextBlock Grid.Row="0" Text="Предпросмотр DDL выбранной таблицы (PostgreSQL):" FontWeight="Bold" Margin="0,0,0,6" />
+				<TextBox Grid.Row="1"
+						 Text="{Binding SelectedTableDdlPreview}"
+						 IsReadOnly="True"
+						 AcceptsReturn="True"
+						 FontFamily="Consolas, Monospace"
+						 FontSize="13" />
+			</Grid>
+		</Grid>
+	</Grid>
+</UserControl>

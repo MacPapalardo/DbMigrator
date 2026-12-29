@@ -1,0 +1,120 @@
+﻿<UserControl xmlns="https://github.com/avaloniaui"
+	         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:vm="using:DbMigrator.Desktop.ViewModels.Steps"
+             x:Class="DbMigrator.Desktop.Views.Steps.Step1ConnectionsView"
+             x:DataType="vm:Step1ConnectionsViewModel">
+
+	<Grid ColumnDefinitions="*,24,*">
+
+		<!-- Источник -->
+		<Border Grid.Column="0" BorderBrush="#444444" BorderThickness="1" CornerRadius="6" Padding="16">
+			<StackPanel Spacing="10">
+				<Grid ColumnDefinitions="*,Auto">
+					<TextBlock Grid.Column="0" Text="1. База данных ИСТОЧНИК" FontSize="15" FontWeight="Bold" VerticalAlignment="Center" />
+					<CheckBox Grid.Column="1" IsChecked="{Binding SrcUseRawString}" Content="Строка подключения" />
+				</Grid>
+
+				<TextBlock Text="Тип СУБД:" />
+				<ComboBox ItemsSource="{Binding AvailableEngines}" SelectedItem="{Binding SelectedSourceEngine}" HorizontalAlignment="Stretch" />
+
+				<StackPanel IsVisible="{Binding SrcUseRawString}" Spacing="6">
+					<TextBlock Text="Строка подключения (Connection String):" />
+					<TextBox Text="{Binding SrcRawConnectionString}" AcceptsReturn="True" TextWrapping="Wrap" Height="150" FontFamily="Consolas, Monospace" />
+				</StackPanel>
+
+				<StackPanel IsVisible="{Binding IsSrcFieldsMode}" Spacing="10">
+					<Grid ColumnDefinitions="*,12,140">
+						<StackPanel Grid.Column="0">
+							<TextBlock Text="Сервер / Хост:" Margin="0,0,0,4"/>
+							<TextBox Text="{Binding SrcHost}" Watermark="localhost или IP" />
+						</StackPanel>
+						<StackPanel Grid.Column="2">
+							<TextBlock Text="Порт:" Margin="0,0,0,4"/>
+							<NumericUpDown Value="{Binding SrcPort}" Minimum="1" Maximum="65535" ShowButtonSpinner="False" />
+						</StackPanel>
+					</Grid>
+
+					<StackPanel IsVisible="{Binding IsSrcStandardDb}" Spacing="4">
+						<TextBlock Text="Имя базы данных:" />
+						<TextBox Text="{Binding SrcDatabase}" Watermark="Например: ProductionDb" />
+					</StackPanel>
+
+					<StackPanel IsVisible="{Binding IsSrcOracle}" Spacing="4">
+						<TextBlock Text="Service Name / SID:" />
+						<TextBox Text="{Binding SrcServiceName}" Watermark="ORCL" />
+					</StackPanel>
+
+					<CheckBox IsVisible="{Binding IsSrcMsSql}" IsChecked="{Binding SrcWindowsAuth}" Content="Windows-аутентификация (Trusted Connection)" />
+
+					<StackPanel IsVisible="{Binding IsSrcCredentialsVisible}" Spacing="8">
+						<TextBlock Text="Имя пользователя (Login):" />
+						<TextBox Text="{Binding SrcUsername}" />
+
+						<TextBlock Text="Пароль:" />
+						<TextBox Text="{Binding SrcPassword}" PasswordChar="*" />
+					</StackPanel>
+				</StackPanel>
+			</StackPanel>
+		</Border>
+
+		<!-- Приемник -->
+		<Border Grid.Column="2" BorderBrush="#444444" BorderThickness="1" CornerRadius="6" Padding="16">
+			<StackPanel Spacing="10">
+				<Grid ColumnDefinitions="*,Auto">
+					<TextBlock Grid.Column="0" Text="2. База данных ПРИЕМНИК" FontSize="15" FontWeight="Bold" VerticalAlignment="Center" />
+					<CheckBox Grid.Column="1" IsChecked="{Binding DstUseRawString}" Content="Строка подключения" />
+				</Grid>
+
+				<TextBlock Text="Тип СУБД:" />
+				<ComboBox ItemsSource="{Binding AvailableEngines}" SelectedItem="{Binding SelectedTargetEngine}" HorizontalAlignment="Stretch" />
+
+				<StackPanel IsVisible="{Binding DstUseRawString}" Spacing="6">
+					<TextBlock Text="Строка подключения (Connection String):" />
+					<TextBox Text="{Binding DstRawConnectionString}" AcceptsReturn="True" TextWrapping="Wrap" Height="150" FontFamily="Consolas, Monospace" />
+				</StackPanel>
+
+				<StackPanel IsVisible="{Binding IsDstFieldsMode}" Spacing="10">
+					<Grid ColumnDefinitions="*,12,140">
+						<StackPanel Grid.Column="0">
+							<TextBlock Text="Сервер / Хост:" Margin="0,0,0,4"/>
+							<TextBox Text="{Binding DstHost}" Watermark="localhost или IP" />
+						</StackPanel>
+						<StackPanel Grid.Column="2">
+							<TextBlock Text="Порт:" Margin="0,0,0,4"/>
+							<NumericUpDown Value="{Binding DstPort}" Minimum="1" Maximum="65535" ShowButtonSpinner="False" />
+						</StackPanel>
+					</Grid>
+
+					<StackPanel IsVisible="{Binding IsDstStandardDb}" Spacing="4">
+						<TextBlock Text="Целевая база данных:" />
+						<TextBox Text="{Binding DstDatabase}" Watermark="Например: target_db" />
+					</StackPanel>
+
+					<StackPanel IsVisible="{Binding IsDstOracle}" Spacing="4">
+						<TextBlock Text="Service Name / SID:" />
+						<TextBox Text="{Binding DstServiceName}" Watermark="ORCL" />
+					</StackPanel>
+
+					<CheckBox IsVisible="{Binding IsDstMsSql}" IsChecked="{Binding DstWindowsAuth}" Content="Windows-аутентификация (Trusted Connection)" />
+
+					<StackPanel IsVisible="{Binding IsDstCredentialsVisible}" Spacing="8">
+						<TextBlock Text="Имя пользователя (Login):" />
+						<TextBox Text="{Binding DstUsername}" />
+
+						<TextBlock Text="Пароль:" />
+						<TextBox Text="{Binding DstPassword}" PasswordChar="*" />
+					</StackPanel>
+				</StackPanel>
+
+				<Button Content="Проверить соединения и загрузить схему  ➔"
+						Command="{Binding ConnectAndLoadSchemaCommand}"
+						IsEnabled="{Binding IsNotBusy}"
+						HorizontalAlignment="Stretch"
+						HorizontalContentAlignment="Center"
+						Padding="12,10"
+						Margin="0,12,0,0"
+						FontWeight="Bold" />
+			</StackPanel>
+		</Border>
+	</Grid>
+</UserControl>

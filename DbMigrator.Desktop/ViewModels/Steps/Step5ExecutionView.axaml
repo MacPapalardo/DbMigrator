@@ -1,0 +1,42 @@
+﻿<UserControl xmlns="https://github.com/avaloniaui"
+	         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:vm="using:DbMigrator.Desktop.ViewModels.Steps"
+             x:Class="DbMigrator.Desktop.Views.Steps.Step5ExecutionView"
+             x:DataType="vm:Step5ExecutionViewModel">
+
+	<Grid RowDefinitions="Auto,Auto,Auto,*">
+		<Border Grid.Row="0" BorderBrush="#444" BorderThickness="1" CornerRadius="6" Padding="14" Margin="0,0,0,12">
+			<StackPanel Spacing="6">
+				<TextBlock Text="Проверьте параметры перед запуском:" FontSize="15" FontWeight="Bold" />
+				<TextBlock Text="{Binding FinalSummaryText}" LineHeight="22" />
+			</StackPanel>
+		</Border>
+
+		<StackPanel Grid.Row="1" Orientation="Horizontal" Spacing="10" Margin="0,0,0,12">
+			<Button Content="▶  ЗАПУСТИТЬ МИГРАЦИЮ"
+					Command="{Binding StartMigrationCommand}"
+					IsEnabled="{Binding CanStartMigration}"
+					Padding="18,10"
+					FontWeight="Bold" />
+			<Button Content="Остановить"
+					Command="{Binding CancelMigrationCommand}"
+					IsEnabled="{Binding IsBusy}"
+					Padding="14,10" />
+			<Button Content="📂 Открыть папку с .SQL отчетом"
+					Command="{Binding OpenExportFolderCommand}"
+					IsVisible="{Binding HasExportedManualSql}"
+					Padding="14,10" />
+			<Button Content="↻  В начало (Новая миграция)"
+					Command="{Binding ResetToStartCommand}"
+					IsVisible="{Binding IsMigrationCompleted}"
+					Padding="14,10" />
+		</StackPanel>
+
+		<ProgressBar Grid.Row="2" Minimum="0" Maximum="100" Value="{Binding ProgressPercent}" Height="10" Margin="0,0,0,12" />
+
+		<Grid Grid.Row="3" RowDefinitions="Auto,*">
+			<TextBlock Grid.Row="0" Text="Журнал выполнения:" FontWeight="Bold" Margin="0,0,0,6" />
+			<ListBox Grid.Row="1" ItemsSource="{Binding MigrationLogs}" BorderThickness="1" CornerRadius="4" FontFamily="Consolas, Monospace" FontSize="12" />
+		</Grid>
+	</Grid>
+</UserControl>
