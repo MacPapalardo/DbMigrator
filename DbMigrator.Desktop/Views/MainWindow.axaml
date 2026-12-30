@@ -4,11 +4,10 @@
         xmlns:models="using:DbMigrator.Core.Models"
         xmlns:d="http://schemas.microsoft.com/expression/blend/2008"
         xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
-        mc:Ignorable="d" d:DesignWidth="800" d:DesignHeight="450"
         x:Class="DbMigrator.Desktop.Views.MainWindow"
         x:DataType="vm:MainViewModel"
-        Title="DbMigrator — Мастер миграции баз данных"
-        Width="1220" Height="760"
+        Title="DbMigrator"
+        Width="1240" Height="780"
         WindowStartupLocation="CenterScreen"
         ExtendClientAreaToDecorationsHint="True"
         ExtendClientAreaChromeHints="NoChrome"
@@ -18,51 +17,59 @@
 		<vm:MainViewModel />
 	</Design.DataContext>
 
-	<Border BorderBrush="#3A3A3A" BorderThickness="1">
+	<Border BorderBrush="#282A2C" BorderThickness="1" Background="#131314">
 		<Grid RowDefinitions="Auto,*,Auto,Auto">
 
-			<!-- Кастомная шапка окна -->
-			<Border Grid.Row="0" Background="#181818" Padding="18,10" PointerPressed="TitleBar_PointerPressed">
+			<!-- Минималистичная шапка окна -->
+			<Border Grid.Row="0" Background="#131314" Padding="24,14,16,10" PointerPressed="TitleBar_PointerPressed">
 				<Grid ColumnDefinitions="*,Auto,Auto">
-					<StackPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center" Spacing="12">
-						<TextBlock Text="DbMigrator" FontWeight="Bold" Foreground="#4FC3F7" FontSize="15" />
-						<TextBlock Text="|" Foreground="#555555" />
-						<TextBlock Text="{Binding StepTitle}" FontSize="15" FontWeight="SemiBold" Foreground="White" />
+					<StackPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center" Spacing="10">
+						<!-- Векторная иконка базы данных со стрелкой -->
+						<PathIcon Width="18" Height="18" Foreground="#A8C7FA"
+								  Data="M12,3C7.58,3 4,4.79 4,7C4,9.21 7.58,11 12,11C16.42,11 20,9.21 20,7C20,4.79 16.42,3 12,3M4,9V12C4,14.21 7.58,16 12,16C16.42,16 20,14.21 20,12V9C20,11.21 16.42,13 12,13C7.58,13 4,11.21 4,9M4,14V17C4,19.21 7.58,21 12,21C16.42,21 20,19.21 20,17V14C20,16.21 16.42,18 12,18C7.58,18 4,16.21 4,14Z" />
+						<TextBlock Text="DbMigrator" FontWeight="Bold" Foreground="#A8C7FA" FontSize="16" VerticalAlignment="Center" />
+						<TextBlock Text="•" Foreground="#5F6368" VerticalAlignment="Center" />
+						<TextBlock Text="{Binding StepTitle}" FontSize="15" FontWeight="SemiBold" Foreground="#E3E3E3" VerticalAlignment="Center" />
 					</StackPanel>
 
-					<TextBlock Grid.Column="1" Text="{Binding DirectionHeader}" VerticalAlignment="Center" Foreground="#A0A0A0" Margin="0,0,20,0" />
+					<!-- Капсула направления миграции -->
+					<Border Grid.Column="1" Background="#1E1F20" BorderBrush="#333537" BorderThickness="1" CornerRadius="14" Padding="14,5" Margin="0,0,18,0">
+						<TextBlock Text="{Binding DirectionHeader}" FontSize="12.5" FontWeight="SemiBold" Foreground="#C4C7C5" />
+					</Border>
 
+					<!-- Кнопки управления окном -->
 					<StackPanel Grid.Column="2" Orientation="Horizontal" Spacing="4">
-						<Button Content="—" Click="MinimizeButton_Click" Width="34" Height="28" HorizontalContentAlignment="Center" VerticalContentAlignment="Center" Background="Transparent" />
-						<Button Content="☐" Click="MaximizeRestoreButton_Click" Width="34" Height="28" HorizontalContentAlignment="Center" VerticalContentAlignment="Center" Background="Transparent" />
-						<Button Content="✕" Click="CloseButton_Click" Width="34" Height="28" HorizontalContentAlignment="Center" VerticalContentAlignment="Center" Background="Transparent" />
+						<Button Classes="WinBtn" Content="—" Click="MinimizeButton_Click" />
+						<Button Classes="WinBtn" Content="☐" Click="MaximizeRestoreButton_Click" />
+						<Button Classes="WinBtn WinClose" Content="✕" Click="CloseButton_Click" />
 					</StackPanel>
 				</Grid>
 			</Border>
 
-			<!-- Контейнер для текущей страницы Мастера -->
-			<ContentControl Grid.Row="1" Content="{Binding CurrentPage}" Margin="20,16,20,0" />
+			<!-- Рабочая область страниц -->
+			<ContentControl Grid.Row="1" Content="{Binding CurrentPage}" Margin="24,8,24,0" />
 
-			<Grid Grid.Row="2" ColumnDefinitions="Auto,*,Auto" Margin="20,16,20,8">
-				<Button Grid.Column="0" Content="⬅  Назад" Command="{Binding GoBackCommand}" IsEnabled="{Binding CanGoBack}" Padding="16,8" />
+			<!-- Нижняя панель навигации -->
+			<Grid Grid.Row="2" ColumnDefinitions="Auto,*,Auto" Margin="24,16,24,8">
+				<Button Grid.Column="0" Content="←  Назад" Command="{Binding GoBackCommand}" IsEnabled="{Binding CanGoBack}" />
 
 				<StackPanel Grid.Column="2" Orientation="Horizontal">
-					<Button Content="Далее  ➔"
+					<Button Classes="Primary"
+							Content="Далее  →"
 							Command="{Binding GoNextCommand}"
 							IsEnabled="{Binding CanGoNext}"
-							IsVisible="{Binding IsNextVisible}"
-							Padding="16,8"
-							FontWeight="SemiBold" />
-					<Button Content="Завершить"
+							IsVisible="{Binding IsNextVisible}" />
+					<Button Classes="Primary"
+							Content="Завершить"
 							Command="{Binding FinishAndCloseCommand}"
-							IsVisible="{Binding IsFinishVisible}"
-							Padding="18,8"
-							FontWeight="Bold" />
+							IsVisible="{Binding IsFinishVisible}" />
 				</StackPanel>
 			</Grid>
 
 			<!-- Статус-бар -->
-			<TextBlock Grid.Row="3" Text="{Binding StatusMessage}" Foreground="#A0A0A0" TextWrapping="Wrap" Margin="20,0,20,14" />
+			<Border Grid.Row="3" Background="#1E1F20" CornerRadius="10" Padding="14,8" Margin="24,0,24,16">
+				<TextBlock Text="{Binding StatusMessage}" Foreground="#9AA0A6" FontSize="12.5" TextWrapping="Wrap" />
+			</Border>
 
 		</Grid>
 	</Border>

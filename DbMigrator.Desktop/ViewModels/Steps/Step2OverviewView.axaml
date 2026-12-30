@@ -11,31 +11,31 @@
 		</Border>
 
 		<Grid Grid.Row="1" ColumnDefinitions="*,12,*,12,*,12,*,12,*" Margin="0,0,0,16">
-			<Border Grid.Column="0" BorderBrush="#444" BorderThickness="1" CornerRadius="6" Padding="12">
+			<Border Grid.Column="0" BorderBrush="#444" BorderThickness="1" CornerRadius="6" Padding="12" Classes="Card">
 				<StackPanel>
 					<TextBlock Text="Таблиц" Foreground="#A0A0A0" />
 					<TextBlock Text="{Binding TotalTablesCount}" FontSize="22" FontWeight="Bold" />
 				</StackPanel>
 			</Border>
-			<Border Grid.Column="2" BorderBrush="#444" BorderThickness="1" CornerRadius="6" Padding="12">
+			<Border Grid.Column="2" BorderBrush="#444" BorderThickness="1" CornerRadius="6" Padding="12" Classes="Card">
 				<StackPanel>
 					<TextBlock Text="Всего строк (прибл.)" Foreground="#A0A0A0" />
 					<TextBlock Text="{Binding TotalRowsEstimate, StringFormat=\{0:N0\}}" FontSize="22" FontWeight="Bold" />
 				</StackPanel>
 			</Border>
-			<Border Grid.Column="4" BorderBrush="#444" BorderThickness="1" CornerRadius="6" Padding="12">
+			<Border Grid.Column="4" BorderBrush="#444" BorderThickness="1" CornerRadius="6" Padding="12" Classes="Card">
 				<StackPanel>
 					<TextBlock Text="Представлений (Views)" Foreground="#A0A0A0" />
 					<TextBlock Text="{Binding ViewsCount}" FontSize="22" FontWeight="Bold" />
 				</StackPanel>
 			</Border>
-			<Border Grid.Column="6" BorderBrush="#444" BorderThickness="1" CornerRadius="6" Padding="12">
+			<Border Grid.Column="6" BorderBrush="#444" BorderThickness="1" CornerRadius="6" Padding="12" Classes="Card">
 				<StackPanel>
 					<TextBlock Text="Процедур и функций" Foreground="#A0A0A0" />
 					<TextBlock Text="{Binding ProceduresCount}" FontSize="22" FontWeight="Bold" />
 				</StackPanel>
 			</Border>
-			<Border Grid.Column="8" BorderBrush="#444" BorderThickness="1" CornerRadius="6" Padding="12">
+			<Border Grid.Column="8" BorderBrush="#444" BorderThickness="1" CornerRadius="6" Padding="12" Classes="Card">
 				<StackPanel>
 					<TextBlock Text="Триггеров" Foreground="#A0A0A0" />
 					<TextBlock Text="{Binding TriggersCount}" FontSize="22" FontWeight="Bold" />
@@ -44,7 +44,7 @@
 		</Grid>
 
 		<Grid Grid.Row="2" RowDefinitions="Auto,*">
-			<Border Grid.Row="0" Background="#252526" Padding="10,6" CornerRadius="4" Margin="0,0,0,6">
+			<Border Grid.Row="0" Background="#282A2C" Padding="10,6" CornerRadius="10" Margin="0,0,0,6">
 				<Grid ColumnDefinitions="120,*,140,100,100">
 					<TextBlock Grid.Column="0" Text="Схема" FontWeight="Bold" Foreground="White"/>
 					<TextBlock Grid.Column="1" Text="Таблица" FontWeight="Bold" Foreground="White"/>

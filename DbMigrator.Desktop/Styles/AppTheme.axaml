@@ -1,0 +1,212 @@
+﻿<Styles xmlns="https://github.com/avaloniaui"
+	    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+
+	<!-- Базовые цвета и шрифты -->
+	<Style Selector="Window">
+		<Setter Property="Background" Value="#131314" />
+		<Setter Property="Foreground" Value="#E3E3E3" />
+		<Setter Property="FontFamily" Value="Segoe UI, Inter, Roboto, sans-serif" />
+		<Setter Property="FontSize" Value="13.5" />
+	</Style>
+
+	<Style Selector="TextBlock">
+		<Setter Property="Foreground" Value="#E3E3E3" />
+	</Style>
+
+	<!-- Карточки (панели) -->
+	<Style Selector="Border.Card">
+		<Setter Property="Background" Value="#1E1F20" />
+		<Setter Property="BorderBrush" Value="#333537" />
+		<Setter Property="BorderThickness" Value="1" />
+		<Setter Property="CornerRadius" Value="16" />
+		<Setter Property="Padding" Value="18" />
+	</Style>
+
+	<!-- Поля ввода -->
+	<Style Selector="TextBox">
+		<Setter Property="Background" Value="#282A2C" />
+		<Setter Property="Foreground" Value="#E3E3E3" />
+		<Setter Property="BorderBrush" Value="#3C4043" />
+		<Setter Property="BorderThickness" Value="1" />
+		<Setter Property="CornerRadius" Value="10" />
+		<Setter Property="Padding" Value="12,8" />
+	</Style>
+	<Style Selector="TextBox:focus /template/ Border#PART_BorderElement">
+		<Setter Property="BorderBrush" Value="#A8C7FA" />
+		<Setter Property="Background" Value="#282A2C" />
+	</Style>
+
+	<!-- Выпадающие списки и числовые поля -->
+	<Style Selector="ComboBox, NumericUpDown">
+		<Setter Property="Background" Value="#282A2C" />
+		<Setter Property="Foreground" Value="#E3E3E3" />
+		<Setter Property="BorderBrush" Value="#3C4043" />
+		<Setter Property="BorderThickness" Value="1" />
+		<Setter Property="CornerRadius" Value="10" />
+	</Style>
+
+	<!-- Обычные кнопки -->
+	<Style Selector="Button">
+		<Setter Property="Background" Value="#282A2C" />
+		<Setter Property="Foreground" Value="#E3E3E3" />
+		<Setter Property="BorderBrush" Value="#3C4043" />
+		<Setter Property="BorderThickness" Value="1" />
+		<Setter Property="CornerRadius" Value="18" />
+		<Setter Property="Padding" Value="16,8" />
+		<Setter Property="Cursor" Value="Hand" />
+	</Style>
+	<Style Selector="Button:pointerover /template/ ContentPresenter">
+		<Setter Property="Background" Value="#333537" />
+	</Style>
+
+	<!-- Главная акцентная кнопка (как кнопка отправки на скриншоте) -->
+	<Style Selector="Button.Primary">
+		<Setter Property="Background" Value="#A8C7FA" />
+		<Setter Property="Foreground" Value="#041E49" />
+		<Setter Property="BorderThickness" Value="0" />
+		<Setter Property="FontWeight" Value="Bold" />
+	</Style>
+	<Style Selector="Button.Primary:pointerover /template/ ContentPresenter">
+		<Setter Property="Background" Value="#C2D7FC" />
+		<Setter Property="TextBlock.Foreground" Value="#041E49" />
+	</Style>
+	<Style Selector="Button.Primary:disabled /template/ ContentPresenter">
+		<Setter Property="Background" Value="#282A2C" />
+		<Setter Property="TextBlock.Foreground" Value="#6E7275" />
+	</Style>
+
+	<!-- Кнопки управления окном в шапке -->
+	<Style Selector="Button.WinBtn">
+		<Setter Property="Background" Value="Transparent" />
+		<Setter Property="BorderThickness" Value="0" />
+		<Setter Property="CornerRadius" Value="14" />
+		<Setter Property="Width" Value="32" />
+		<Setter Property="Height" Value="32" />
+		<Setter Property="Padding" Value="0" />
+		<Setter Property="HorizontalContentAlignment" Value="Center" />
+		<Setter Property="VerticalContentAlignment" Value="Center" />
+	</Style>
+	<Style Selector="Button.WinBtn:pointerover /template/ ContentPresenter">
+		<Setter Property="Background" Value="#282A2C" />
+	</Style>
+	<Style Selector="Button.WinClose:pointerover /template/ ContentPresenter">
+		<Setter Property="Background" Value="#C5221F" />
+	</Style>
+
+	<!-- Списки (таблицы, объекты, логи) -->
+	<Style Selector="ListBox">
+		<Setter Property="Background" Value="#1E1F20" />
+		<Setter Property="BorderBrush" Value="#333537" />
+		<Setter Property="BorderThickness" Value="1" />
+		<Setter Property="CornerRadius" Value="12" />
+		<Setter Property="Padding" Value="4" />
+	</Style>
+	<Style Selector="ListBoxItem">
+		<Setter Property="CornerRadius" Value="8" />
+		<Setter Property="Padding" Value="8,6" />
+	</Style>
+	<Style Selector="ListBoxItem:selected /template/ ContentPresenter">
+		<Setter Property="Background" Value="#2B3648" />
+	</Style>
+
+	<!-- Прогресс-бар -->
+	<Style Selector="ProgressBar">
+		<Setter Property="Background" Value="#282A2C" />
+		<Setter Property="Foreground" Value="#A8C7FA" />
+		<Setter Property="CornerRadius" Value="6" />
+		<Setter Property="Height" Value="8" />
+	</Style>
+
+	<!-- Поля ввода с плавной подсветкой -->
+	<Style Selector="TextBox">
+		<Setter Property="Background" Value="#282A2C" />
+		<Setter Property="Foreground" Value="#E3E3E3" />
+		<Setter Property="BorderBrush" Value="#3C4043" />
+		<Setter Property="BorderThickness" Value="1" />
+		<Setter Property="CornerRadius" Value="10" />
+		<Setter Property="Padding" Value="12,8" />
+	</Style>
+
+	<Style Selector="TextBox /template/ Border#PART_BorderElement">
+		<Setter Property="Transitions">
+			<Transitions>
+				<BrushTransition Property="Background" Duration="0:0:0.18" />
+				<BrushTransition Property="BorderBrush" Duration="0:0:0.18" />
+			</Transitions>
+		</Setter>
+	</Style>
+
+	<Style Selector="TextBox:pointerover /template/ Border#PART_BorderElement">
+		<Setter Property="Background" Value="#2F3134" />
+		<Setter Property="BorderBrush" Value="#5F6368" />
+	</Style>
+
+	<Style Selector="TextBox:focus /template/ Border#PART_BorderElement">
+		<Setter Property="Background" Value="#282A2C" />
+		<Setter Property="BorderBrush" Value="#A8C7FA" />
+	</Style>
+
+	<!-- Выпадающие списки (ComboBox) с плавной подсветкой -->
+	<Style Selector="ComboBox /template/ Border#Background">
+		<Setter Property="Transitions">
+			<Transitions>
+				<BrushTransition Property="Background" Duration="0:0:0.18" />
+				<BrushTransition Property="BorderBrush" Duration="0:0:0.18" />
+			</Transitions>
+		</Setter>
+	</Style>
+
+	<Style Selector="ComboBox:pointerover /template/ Border#Background">
+		<Setter Property="Background" Value="#2F3134" />
+		<Setter Property="BorderBrush" Value="#5F6368" />
+	</Style>
+
+	<Style Selector="ComboBox:focus /template/ Border#Background, ComboBox:dropdownopen /template/ Border#Background">
+		<Setter Property="Background" Value="#282A2C" />
+		<Setter Property="BorderBrush" Value="#A8C7FA" />
+	</Style>
+
+	<!-- Числовые поля (NumericUpDown) в едином стиле с TextBox -->
+	<Style Selector="NumericUpDown">
+		<Setter Property="Background" Value="#282A2C" />
+		<Setter Property="BorderBrush" Value="#3C4043" />
+		<Setter Property="BorderThickness" Value="1" />
+		<Setter Property="CornerRadius" Value="10" />
+		<Setter Property="Padding" Value="12,0" />
+		<Setter Property="VerticalContentAlignment" Value="Center" />
+	</Style>
+
+	<Style Selector="NumericUpDown /template/ ButtonSpinner">
+		<Setter Property="Background" Value="Transparent" />
+		<Setter Property="BorderThickness" Value="0" />
+		<Setter Property="Padding" Value="0" />
+	</Style>
+
+	<Style Selector="NumericUpDown:pointerover">
+		<Setter Property="Background" Value="#2F3134" />
+		<Setter Property="BorderBrush" Value="#5F6368" />
+	</Style>
+
+	<Style Selector="NumericUpDown:focus-within">
+		<Setter Property="Background" Value="#282A2C" />
+		<Setter Property="BorderBrush" Value="#A8C7FA" />
+	</Style>
+
+	<!-- Делаем внутренний TextBox прозрачным и выравниваем текст по центру -->
+	<Style Selector="NumericUpDown TextBox">
+		<Setter Property="Background" Value="Transparent" />
+		<Setter Property="BorderThickness" Value="0" />
+		<Setter Property="Padding" Value="0,8" />
+		<Setter Property="VerticalContentAlignment" Value="Center" />
+	</Style>
+
+	<Style Selector="NumericUpDown TextBox /template/ Border#PART_BorderElement">
+		<Setter Property="Background" Value="Transparent" />
+		<Setter Property="BorderThickness" Value="0" />
+	</Style>
+
+	<Style Selector="NumericUpDown TextBox:pointerover /template/ Border#PART_BorderElement, NumericUpDown TextBox:focus /template/ Border#PART_BorderElement">
+		<Setter Property="Background" Value="Transparent" />
+		<Setter Property="BorderThickness" Value="0" />
+	</Style>
+</Styles>

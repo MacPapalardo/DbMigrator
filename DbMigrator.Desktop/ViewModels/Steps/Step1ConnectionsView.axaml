@@ -7,7 +7,7 @@
 	<Grid ColumnDefinitions="*,56,*">
 
 		<!-- Источник -->
-		<Border Grid.Column="0" BorderBrush="#444444" BorderThickness="1" CornerRadius="6" Padding="16">
+		<Border Grid.Column="0" Classes="Card">
 			<StackPanel Spacing="10">
 				<Grid ColumnDefinitions="*,Auto">
 					<TextBlock Grid.Column="0" Text="1. База данных ИСТОЧНИК" FontSize="15" FontWeight="Bold" VerticalAlignment="Center" />
@@ -65,12 +65,13 @@
 				HorizontalAlignment="Center"
 				VerticalAlignment="Center"
 				Width="40" Height="40"
+				Padding="0"
 				FontSize="18"
 				HorizontalContentAlignment="Center"
 				VerticalContentAlignment="Center" />
 		
 		<!-- Приемник -->
-		<Border Grid.Column="2" BorderBrush="#444444" BorderThickness="1" CornerRadius="6" Padding="16">
+		<Border Grid.Column="2" Classes="Card">
 			<StackPanel Spacing="10">
 				<Grid ColumnDefinitions="*,Auto">
 					<TextBlock Grid.Column="0" Text="2. База данных ПРИЕМНИК" FontSize="15" FontWeight="Bold" VerticalAlignment="Center" />
@@ -125,7 +126,9 @@
 						HorizontalContentAlignment="Center"
 						Padding="12,10"
 						Margin="0,12,0,0"
-						FontWeight="Bold" />
+						FontWeight="Bold"
+						Classes="Primary"
+						CornerRadius="20"/>
 			</StackPanel>
 		</Border>
 	</Grid>

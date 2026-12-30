@@ -6,7 +6,7 @@
 
 	<Grid RowDefinitions="Auto,*">
 
-		<Border Grid.Row="0" BorderBrush="#444" BorderThickness="1" CornerRadius="6" Padding="12" Margin="0,0,0,12">
+		<Border Grid.Row="0" BorderBrush="#444" BorderThickness="1" CornerRadius="6" Padding="12" Margin="0,0,0,12" Classes="Card">
 			<WrapPanel Orientation="Horizontal">
 				<CheckBox IsChecked="{Binding SchemaOnly}"
 						  Content="Переносить только структуру (без данных)"
@@ -33,7 +33,7 @@
 					<Button Grid.Column="2" Content="Снять" Command="{Binding DeselectAllTablesCommand}" />
 				</Grid>
 
-				<Border Grid.Row="1" Background="#252526" Padding="10,6" CornerRadius="4" Margin="0,0,0,6">
+				<Border Grid.Row="1" Padding="10,6" Margin="0,0,0,6" Background="#282A2C" CornerRadius="10">
 					<Grid ColumnDefinitions="36,80,*,100">
 						<TextBlock Grid.Column="0" Text="✓" FontWeight="Bold" Foreground="White"/>
 						<TextBlock Grid.Column="1" Text="Схема" FontWeight="Bold" Foreground="White"/>
