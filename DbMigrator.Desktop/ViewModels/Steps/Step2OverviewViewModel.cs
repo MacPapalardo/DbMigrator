@@ -26,7 +26,10 @@ public class Step2OverviewViewModel : ViewModelBase
         TotalRowsEstimate = Tables.Sum(t => t.EstimatedRowCount);
 
         ViewsCount = schema.ProgrammableObjects.Count(o => o.ObjectType.Contains("VIEW", StringComparison.OrdinalIgnoreCase));
-        ProceduresCount = schema.ProgrammableObjects.Count(o => o.ObjectType.Contains("PROCEDURE", StringComparison.OrdinalIgnoreCase));
+        ProceduresCount = schema.ProgrammableObjects.Count(o =>
+            (o.ObjectType.Contains("PROCEDURE", StringComparison.OrdinalIgnoreCase) ||
+             o.ObjectType.Contains("FUNCTION", StringComparison.OrdinalIgnoreCase)) &&
+            !o.Definition.Contains("RETURNS trigger", StringComparison.OrdinalIgnoreCase));
         TriggersCount = schema.ProgrammableObjects.Count(o => o.ObjectType.Contains("TRIGGER", StringComparison.OrdinalIgnoreCase));
         FunctionsCount = schema.ProgrammableObjects.Count(o => o.ObjectType.Contains("FUNCTION", StringComparison.OrdinalIgnoreCase));
 

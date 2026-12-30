@@ -16,7 +16,6 @@ public partial class Step5ExecutionViewModel : ViewModelBase
 {
     private readonly MainViewModel _main;
     private readonly MigrationEngine _migrationEngine = new();
-    private readonly ProgrammabilityConverter _progConverter = new();
     private CancellationTokenSource? _cts;
     private string? _lastExportDirectory;
 
@@ -46,10 +45,10 @@ public partial class Step5ExecutionViewModel : ViewModelBase
             $"• Направление: {session.SourceConnection.EngineType}  ➔  {session.TargetConnection.EngineType}\n" +
             $"• Выбрано таблиц: {session.SelectedTables.Count} из {totalTables}\n" +
             $"• Режим переноса: {(opts.SchemaOnly ? "ТОЛЬКО СТРУКТУРА (без копирования строк)" : $"Структура + Данные (прибл. {session.SelectedTables.Sum(t => t.EstimatedRowCount):N0} строк)")}\n" +
-            $"• Регистр идентификаторов: {(opts.ConvertIdentifiersToSnakeCase ? "Приводить к snake_case" : "Сохранять исходный регистр")}\n" +
+            $"• Преобразование регистра: {(opts.ConvertIdentifiersToSnakeCase ? "Включено (snake_case / PascalCase)" : "Сохранять исходный регистр")}\n" +
             $"• Пересоздание таблиц: {(opts.DropTablesIfExists ? "Да (DROP TABLE IF EXISTS)" : "Нет")}\n" +
             $"• Параллельных потоков: {opts.MaxParallelTables}\n" +
-            $"• Views / Процедуры / Триггеры (автоперенос): {session.SelectedAutoObjects.Count}\n" +
+            $"• Views / Процедуры / Функции (автоперенос): {session.SelectedAutoObjects.Count}\n" +
             $"• Объектов для выгрузки в .SQL (ручная проверка): {session.ManualObjects.Count}";
     }
 
@@ -91,8 +90,13 @@ public partial class Step5ExecutionViewModel : ViewModelBase
 
         try
         {
+            var srcEngine = session.SourceConnection.EngineType;
+            var dstEngine = session.TargetConnection.EngineType;
+
             var result = await _migrationEngine.MigrateAsync(
+                srcEngine,
                 session.SourceConnection.BuildConnectionString(),
+                dstEngine,
                 session.TargetConnection.BuildConnectionString(),
                 session.SelectedTables,
                 session.SelectedAutoObjects,
@@ -111,10 +115,11 @@ public partial class Step5ExecutionViewModel : ViewModelBase
                 _lastExportDirectory = Path.Combine(AppContext.BaseDirectory, $"MigrationReport_{DateTime.Now:yyyyMMdd_HHmmss}");
                 Directory.CreateDirectory(_lastExportDirectory);
 
+                var translator = MigrationProviderFactory.CreateTranslator(srcEngine, dstEngine);
                 var sqlFile = Path.Combine(_lastExportDirectory, "manual_review_objects.sql");
-                var content = _progConverter.FormatSqlDocument(
+                var content = translator.FormatSqlDocument(
                     result.ManualReviewObjects,
-                    "ОБЪЕКТЫ, ТРЕБУЮЩИЕ РУЧНОЙ АДАПТАЦИИ В POSTGRESQL");
+                    $"ОБЪЕКТЫ, ТРЕБУЮЩИЕ РУЧНОЙ АДАПТАЦИИ В {dstEngine}");
 
                 await File.WriteAllTextAsync(sqlFile, content);
                 HasExportedManualSql = true;

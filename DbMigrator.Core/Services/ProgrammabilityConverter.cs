@@ -1,5 +1,7 @@
 ﻿using System.Text;
+using DbMigrator.Core.Abstractions;
 using DbMigrator.Core.Models;
+using DbMigrator.Core.Services.Postgres;
 using Microsoft.SqlServer.TransactSql.ScriptDom;
 
 namespace DbMigrator.Core.Services;
@@ -11,7 +13,7 @@ public record ConvertedProgrammableObject(
     bool IsSupportedForAutoDeploy,
     string? WarningMessage = null);
 
-public class ProgrammabilityConverter
+public class ProgrammabilityConverter : IProgrammabilityTranslator
 {
     private readonly PostgresTypeMapper _typeMapper = new();
 

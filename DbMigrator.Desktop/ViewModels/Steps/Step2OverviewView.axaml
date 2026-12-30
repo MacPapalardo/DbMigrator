@@ -31,7 +31,7 @@
 			</Border>
 			<Border Grid.Column="6" BorderBrush="#444" BorderThickness="1" CornerRadius="6" Padding="12">
 				<StackPanel>
-					<TextBlock Text="Хранимых процедур" Foreground="#A0A0A0" />
+					<TextBlock Text="Процедур и функций" Foreground="#A0A0A0" />
 					<TextBlock Text="{Binding ProceduresCount}" FontSize="22" FontWeight="Bold" />
 				</StackPanel>
 			</Border>

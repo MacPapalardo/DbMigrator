@@ -21,7 +21,7 @@ public partial class ProgrammableSelectionItem : ObservableObject
     public string StatusBadge => CanAutoConvert ? "Авто-перенос" : "Ручная правка (.sql)";
     public string StatusColor => CanAutoConvert ? "#2E7D32" : "#757575";
     public double ItemOpacity => CanAutoConvert ? 1.0 : 0.55;
-    public string WarningText => Converted.WarningMessage ?? "Полностью готово к автоматическому созданию в PostgreSQL.";
+    public string WarningText => Converted.WarningMessage ?? "Полностью готово к автоматическому созданию в целевой БД.";
 
     public ProgrammableSelectionItem(ConvertedProgrammableObject converted, bool isSelected)
     {
@@ -43,9 +43,12 @@ public partial class Step4ProgrammablesViewModel : ViewModelBase
     {
         _main = main;
 
-        var converter = new ProgrammabilityConverter();
+        var translator = MigrationProviderFactory.CreateTranslator(
+            _main.Session.SourceConnection.EngineType,
+            _main.Session.TargetConnection.EngineType);
+
         var rawObjects = _main.Session.LoadedSchema?.ProgrammableObjects ?? new List<ProgrammableObject>();
-        var converted = converter.ConvertBatch(rawObjects, _main.Session.Options);
+        var converted = translator.ConvertBatch(rawObjects, _main.Session.Options);
         _main.Session.AllConvertedObjects = converted;
 
         foreach (var obj in converted)

@@ -1,0 +1,25 @@
+
+Завершающий этап: публикация автономных сборок под Windows и Linux
+
+Чтобы ты мог запускать DbMigrator.Desktop и DbMigrator.Cli на любом чистом компьютере или сервере без установленного .NET SDK/Runtime, настраивается публикация в режиме SelfContained + PublishSingleFile (все библиотеки упакуются в один исполняемый файл).
+
+1. Публикация под Windows (x64)
+
+Открой терминал в корне решения (DbMigrator) и выполни:
+# Сборка десктопного Мастера (один .exe файл)
+dotnet publish DbMigrator.Desktop -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -o ./publish/win-x64/Desktop
+
+# Сборка консольного раннера (один .exe файл)
+dotnet publish DbMigrator.Cli -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -o ./publish/win-x64/Cli
+
+
+2. Публикация под Linux (x64)
+
+Выполняются прямо с твоей Windows-машины (кросс-компиляция в .NET 8 работает из коробки):
+# Сборка консольного раннера для серверов Linux (Ubuntu / Debian / CentOS / Astra)
+dotnet publish DbMigrator.Cli -c Release -r linux-x64 --self-contained true -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -o ./publish/linux-x64/Cli
+
+# Сборка десктопного Мастера для рабочих станций Linux
+dotnet publish DbMigrator.Desktop -c Release -r linux-x64 --self-contained true -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -o ./publish/linux-x64/Desktop
+
+(На Linux после копирования файла достаточно выдать права на запуск: chmod +x DbMigrator.Cli и запустить ./DbMigrator.Cli --config migration.json).

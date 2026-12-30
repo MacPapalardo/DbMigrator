@@ -30,7 +30,6 @@ public partial class TableSelectionItem : ObservableObject
 public partial class Step3TablesViewModel : ViewModelBase
 {
     private readonly MainViewModel _main;
-    private readonly PostgresDdlGenerator _ddlGenerator = new();
     private readonly List<TableSelectionItem> _allItems;
 
     [ObservableProperty] private string _tableSearchFilter = "";
@@ -131,9 +130,12 @@ public partial class Step3TablesViewModel : ViewModelBase
         }
 
         var opts = _main.Session.Options;
-        SelectedTableDdlPreview = _ddlGenerator.GeneratePreDataScript(new[] { SelectedTableItem.Metadata }, opts)
+        var targetEngine = _main.Session.TargetConnection.EngineType;
+        var ddlGen = MigrationProviderFactory.CreateDdlGenerator(targetEngine);
+
+        SelectedTableDdlPreview = ddlGen.GeneratePreDataScript(new[] { SelectedTableItem.Metadata }, opts)
                                   + "\n" +
-                                  _ddlGenerator.GeneratePostDataScript(new[] { SelectedTableItem.Metadata }, opts);
+                                  ddlGen.GeneratePostDataScript(new[] { SelectedTableItem.Metadata }, opts);
     }
 
     [RelayCommand]

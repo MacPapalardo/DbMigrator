@@ -2,7 +2,7 @@
 using DbMigrator.Core.Models;
 using NpgsqlTypes;
 
-namespace DbMigrator.Core.Services;
+namespace DbMigrator.Core.Services.Postgres;
 
 public record MappedColumnInfo(string PostgresType, NpgsqlDbType NpgsqlType);
 

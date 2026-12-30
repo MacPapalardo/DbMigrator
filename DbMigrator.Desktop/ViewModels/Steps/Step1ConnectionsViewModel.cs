@@ -5,7 +5,6 @@ using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
 using DbMigrator.Core.Models;
 using DbMigrator.Core.Services;
-using Npgsql;
 
 namespace DbMigrator.Desktop.ViewModels.Steps;
 
@@ -196,9 +195,9 @@ public partial class Step1ConnectionsViewModel : ViewModelBase
     {
         if (_main.IsBusy) return;
 
-        if (SelectedSourceEngine != DatabaseEngineType.MsSql || SelectedTargetEngine != DatabaseEngineType.PostgreSql)
+        if (!MigrationProviderFactory.IsPairSupported(SelectedSourceEngine, SelectedTargetEngine))
         {
-            _main.StatusMessage = $"Направление {SelectedSourceEngine} -> {SelectedTargetEngine} в разработке. Сейчас поддерживается MsSql -> PostgreSql.";
+            _main.StatusMessage = $"Направление {SelectedSourceEngine} -> {SelectedTargetEngine} пока не поддерживается.";
             return;
         }
 
@@ -216,30 +215,29 @@ public partial class Step1ConnectionsViewModel : ViewModelBase
 
         _main.IsBusy = true;
         OnPropertyChanged(nameof(IsNotBusy));
-        _main.StatusMessage = "Проверяем соединение с MS SQL и PostgreSQL...";
+        _main.StatusMessage = $"Проверяем соединение с {SelectedSourceEngine} и {SelectedTargetEngine}...";
 
         try
         {
             SyncToSession();
             _main.Session.SaveProfiles();
 
-            var msConnStr = _main.Session.SourceConnection.BuildConnectionString();
-            var pgConnStr = _main.Session.TargetConnection.BuildConnectionString();
+            var srcConnStr = _main.Session.SourceConnection.BuildConnectionString();
+            var dstConnStr = _main.Session.TargetConnection.BuildConnectionString();
 
-            await using (var pgConn = new NpgsqlConnection(pgConnStr))
-            {
-                await pgConn.OpenAsync();
-            }
+            var srcReader = MigrationProviderFactory.CreateSchemaReader(SelectedSourceEngine);
+            var dstReader = MigrationProviderFactory.CreateSchemaReader(SelectedTargetEngine);
 
-            _main.StatusMessage = "Подключения успешны! Читаем структуру MS SQL...";
-            var reader = new MsSqlSchemaReader(msConnStr);
-            var schema = await reader.ReadSchemaAsync();
+            await dstReader.TestConnectionAsync(dstConnStr);
+
+            _main.StatusMessage = $"Подключения успешны! Читаем структуру {SelectedSourceEngine}...";
+            var schema = await srcReader.ReadSchemaAsync(srcConnStr);
 
             _main.Session.LoadedSchema = schema;
             _main.Session.SelectedTables = new List<TableMetadata>(schema.Tables);
 
-            var converter = new ProgrammabilityConverter();
-            _main.Session.AllConvertedObjects = converter.ConvertBatch(schema.ProgrammableObjects, _main.Session.Options);
+            var translator = MigrationProviderFactory.CreateTranslator(SelectedSourceEngine, SelectedTargetEngine);
+            _main.Session.AllConvertedObjects = translator.ConvertBatch(schema.ProgrammableObjects, _main.Session.Options);
 
             _main.StatusMessage = "Соединение проверено, схема успешно загружена.";
             _main.NavigateToStep(2);
@@ -253,5 +251,23 @@ public partial class Step1ConnectionsViewModel : ViewModelBase
             _main.IsBusy = false;
             OnPropertyChanged(nameof(IsNotBusy));
         }
+    }
+
+    [RelayCommand]
+    private void SwapConnections()
+    {
+        // Меняем местами все параметры источника и приемника
+        (SelectedSourceEngine, SelectedTargetEngine) = (SelectedTargetEngine, SelectedSourceEngine);
+        (SrcHost, DstHost) = (DstHost, SrcHost);
+        (SrcPort, DstPort) = (DstPort, SrcPort);
+        (SrcDatabase, DstDatabase) = (DstDatabase, SrcDatabase);
+        (SrcServiceName, DstServiceName) = (DstServiceName, SrcServiceName);
+        (SrcUsername, DstUsername) = (DstUsername, SrcUsername);
+        (SrcPassword, DstPassword) = (DstPassword, SrcPassword);
+        (SrcWindowsAuth, DstWindowsAuth) = (DstWindowsAuth, SrcWindowsAuth);
+        (SrcUseRawString, DstUseRawString) = (DstUseRawString, SrcUseRawString);
+        (SrcRawConnectionString, DstRawConnectionString) = (DstRawConnectionString, SrcRawConnectionString);
+
+        _main.StatusMessage = "Параметры источника и приёмника поменялись местами.";
     }
 }

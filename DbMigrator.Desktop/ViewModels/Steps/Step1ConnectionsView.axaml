@@ -4,7 +4,7 @@
              x:Class="DbMigrator.Desktop.Views.Steps.Step1ConnectionsView"
              x:DataType="vm:Step1ConnectionsViewModel">
 
-	<Grid ColumnDefinitions="*,24,*">
+	<Grid ColumnDefinitions="*,56,*">
 
 		<!-- Источник -->
 		<Border Grid.Column="0" BorderBrush="#444444" BorderThickness="1" CornerRadius="6" Padding="16">
@@ -57,6 +57,18 @@
 			</StackPanel>
 		</Border>
 
+		<!-- Кнопка обмена местами по центру -->
+		<Button Grid.Column="1"
+				Content="⇄"
+				ToolTip.Tip="Поменять источник и приёмник местами"
+				Command="{Binding SwapConnectionsCommand}"
+				HorizontalAlignment="Center"
+				VerticalAlignment="Center"
+				Width="40" Height="40"
+				FontSize="18"
+				HorizontalContentAlignment="Center"
+				VerticalContentAlignment="Center" />
+		
 		<!-- Приемник -->
 		<Border Grid.Column="2" BorderBrush="#444444" BorderThickness="1" CornerRadius="6" Padding="16">
 			<StackPanel Spacing="10">

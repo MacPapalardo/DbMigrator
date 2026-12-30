@@ -1,9 +1,10 @@
 ﻿using System.Text;
+using DbMigrator.Core.Abstractions;
 using DbMigrator.Core.Models;
 
-namespace DbMigrator.Core.Services;
+namespace DbMigrator.Core.Services.Postgres;
 
-public class PostgresDdlGenerator
+public class PostgresDdlGenerator : IDdlGenerator
 {
     private readonly PostgresTypeMapper _mapper = new();
     private readonly ProgrammabilityConverter _exprConverter = new();
@@ -195,7 +196,7 @@ public class PostgresDdlGenerator
             return clean[1..];
         }
 
-        if (decimal.TryParse(clean, out _) || (clean.StartsWith('\'') && clean.EndsWith('\'')))
+        if (decimal.TryParse(clean, out _) || clean.StartsWith('\'') && clean.EndsWith('\''))
         {
             return clean;
         }

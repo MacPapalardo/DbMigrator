@@ -1,15 +1,27 @@
-﻿using DbMigrator.Core.Models;
+﻿using DbMigrator.Core.Abstractions;
+using DbMigrator.Core.Models;
 using Microsoft.Data.SqlClient;
 
-namespace DbMigrator.Core.Services;
+namespace DbMigrator.Core.Services.MsSql;
 
-public class MsSqlSchemaReader
+public class MsSqlSchemaReader : ISchemaReader
 {
     private readonly string _connectionString;
 
-    public MsSqlSchemaReader(string connectionString)
+    public MsSqlSchemaReader() => _connectionString = string.Empty;
+    public MsSqlSchemaReader(string connectionString) => _connectionString = connectionString;
+
+    public async Task TestConnectionAsync(string connectionString, CancellationToken ct = default)
     {
-        _connectionString = connectionString;
+        await using var conn = new SqlConnection(connectionString);
+        await conn.OpenAsync(ct);
+    }
+
+    public async Task<DatabaseSchema> ReadSchemaAsync(string connectionString, CancellationToken ct = default)
+    {
+        // Вызывает твою существующую логику чтения с переданным connectionString
+        var reader = new MsSqlSchemaReader(connectionString);
+        return await reader.ReadSchemaAsync(ct);
     }
 
     public async Task<DatabaseSchema> ReadSchemaAsync(CancellationToken ct = default)
@@ -110,7 +122,7 @@ public class MsSqlSchemaReader
         {
             var dataType = reader.GetString(2).ToLowerInvariant();
             var rawMaxLength = reader.GetInt16(3);
-            int actualLength = (rawMaxLength > 0 && (dataType == "nvarchar" || dataType == "nchar")) ? rawMaxLength / 2 : rawMaxLength;
+            int actualLength = rawMaxLength > 0 && (dataType == "nvarchar" || dataType == "nchar") ? rawMaxLength / 2 : rawMaxLength;
 
             columns.Add(new ColumnMetadata
             {
@@ -298,7 +310,7 @@ public class MsSqlSchemaReader
                 var baseType = parenIdx > 0 ? rawType[..parenIdx] : rawType;
 
                 var rawLen = reader.IsDBNull(3) ? (short)0 : reader.GetInt16(3);
-                int actualLen = (rawLen > 0 && (baseType == "nvarchar" || baseType == "nchar")) ? rawLen / 2 : rawLen;
+                int actualLen = rawLen > 0 && (baseType == "nvarchar" || baseType == "nchar") ? rawLen / 2 : rawLen;
 
                 cols.Add(new ColumnMetadata
                 {

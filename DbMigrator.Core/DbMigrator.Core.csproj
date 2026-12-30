@@ -7,6 +7,7 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <Compile Remove="Services\MigrationEngine - Копировать.cs" />
     <Compile Remove="Services\ProgrammabilityConverter - Копировать %282%29.cs" />
     <Compile Remove="Services\ProgrammabilityConverter - Копировать.cs" />
   </ItemGroup>
