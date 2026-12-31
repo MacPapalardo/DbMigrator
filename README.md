@@ -1,8 +1,8 @@
 # DbMigrator
 
-Кроссплатформенный инструмент для высокоскоростной миграции схем, данных и программных объектов между **MS SQL Server**, **PostgreSQL** и **MySQL**, написанный на **C# (.NET 8)**.
+Инструмент для высокоскоростной миграции схем, данных и программных объектов между **MS SQL Server**, **PostgreSQL** и **MySQL**, написанный на **C# (.NET 8)**.
 
-Поддерживает работу как через пошаговый графический интерфейс (**Avalonia UI**), так и в консольном режиме (**Spectre.Console**) для автоматизации и запуска на безголовых Linux-серверах.
+Включает пошаговый графический интерфейс (**Avalonia UI**), консольный раннер для автоматизации (**Spectre.Console**) и интерактивную песочницу для тестирования SQL-трансляторов (**DbMigrator.Sandbox**).
 
 ---
 
@@ -24,13 +24,11 @@
 - **Потоковая передача данных:**
   - Многопоточная загрузка без буферизации всей таблицы в оперативную память: бинарный `COPY` (`NpgsqlBinaryImporter`) для PostgreSQL, нативный `SqlBulkCopy` для MS SQL и `MySqlBulkCopy` (с автоматическим переключением на пакетный Multi-Row `INSERT` при отключенном `local_infile`) для MySQL.
   - Режим **«Только структура»** — перенос DDL, ключей, индексов и кода без копирования строк.
-- **Интеллектуальная трансляция программных объектов (`VIEW`, `FUNCTION`, `PROCEDURE`, `TRIGGER`):**
-  - Для **MS SQL** используется официальный AST-парсер `Microsoft.SqlServer.TransactSql.ScriptDom`.
-  - Автоматическая адаптация процедур, возвращающих наборы строк (`SELECT`), при миграции в PostgreSQL (`FUNCTION ... RETURNS TABLE`), ветвлений `IF / ELSEIF / ELSE`, циклов `WHILE`, блоков `TRY...CATCH` ⇄ `EXCEPTION` ⇄ `DECLARE EXIT HANDLER`, временных таблиц (`#temp` ⇄ `TEMP TABLE` ⇄ `TEMPORARY TABLE`) и триггеров.
-  - Объекты со специфичными конструкциями, не имеющими прямого аналога в целевой СУБД, не прерывают миграцию и сохраняются в отчёт `manual_review_objects.sql`.
-- **Два интерфейса на выбор:**
-  - **`DbMigrator.Desktop`:** 5-шаговый Мастер на Avalonia UI (Windows / Linux) с тёмной темой, обменом подключений в один клик (`⇄`), живым предпросмотром DDL и автосохранением профилей.
-  - **`DbMigrator.Cli`:** консольный раннер для CI/CD, `cron` и Linux-серверов с настройкой через JSON-файл.
+- **Многоуровневая AST-трансляция и валидация SQL (`VIEW`, `FUNCTION`, `PROCEDURE`, `TRIGGER`):**
+  - **MS SQL (`ScriptDom`):** официальный AST-парсер Microsoft (`TSql160Parser`) для разбора T-SQL и валидации сгенерированного кода.
+  - **PostgreSQL (`Npgquery` / `libpg_query`):** нативный C-парсер ядра PostgreSQL для рекурсивного разбора процедурного JSON-AST (`PL/pgSQL`) и предварительной проверки синтаксиса перед накаткой.
+  - **Сложные запросы (`SqlParserCS`):** AST-реврайтер декларативных запросов (CTE `WITH`, подзапросы, оконные функции `OVER`, `CASE`, `JOIN`) между диалектами.
+  - Безопасная обработка: объекты со специфичными конструкциями, не имеющими прямого аналога в целевой СУБД, не прерывают миграцию и сохраняются в отчёт `manual_review_objects.sql`.
 
 ---
 
@@ -38,9 +36,10 @@
 
 ```text
 DbMigrator/
-├── DbMigrator.Core/       # Ядро: провайдеры СУБД (MsSql, Postgres, MySql), DDL, Bulk-загрузчики, трансляторы
-├── DbMigrator.Desktop/    # Кроссплатформенный 5-шаговый Мастер (Avalonia UI 11 + MVVM)
-└── DbMigrator.Cli/        # Консольный раннер (Spectre.Console)
+├── DbMigrator.Core/       # Ядро: провайдеры СУБД (MsSql, Postgres, MySql), DDL, Bulk-загрузчики, AST-трансляторы
+├── DbMigrator.Desktop/    # Графический 5-шаговый Мастер (Avalonia UI 11 + MVVM)
+├── DbMigrator.Cli/        # Консольный раннер для CI/CD и автоматизации (Spectre.Console)
+└── DbMigrator.Sandbox/    # Интерактивный тестер SQL-трансляторов и AST без подключения к БД
 ```
 
 ---
@@ -50,12 +49,12 @@ DbMigrator/
 ### Требования
 - [.NET 8 SDK](https://microsoft.com)
 
-### Запуск графического Мастера (Desktop)
+### 1. Графический Мастер (Desktop)
 ```bash
 dotnet run --project DbMigrator.Desktop
 ```
 
-### Запуск консольной версии (CLI)
+### 2. Консольный раннер (CLI)
 1. Сгенерируйте шаблон файла конфигурации `migration.json`:
 ```bash
 dotnet run --project DbMigrator.Cli -- --init
@@ -65,7 +64,16 @@ dotnet run --project DbMigrator.Cli -- --init
 dotnet run --project DbMigrator.Cli -- --config migration.json
 ```
 
-### Настройка конфигурации CLI (`migration.json`)
+### 3. Тестовая песочница трансляторов (Sandbox)
+Для быстрой проверки конвертации произвольных SQL-запросов, функций и процедур без разворачивания баз данных:
+```bash
+dotnet run --project DbMigrator.Sandbox
+```
+При запуске создаётся файл `input.sql`. Вставьте в него тестируемый SQL-код, выберите направление (`0` — MS SQL, `1` — PostgreSQL, `2` — MySQL): валидный результат выведется в консоль, а при наличии ошибок автоматически откроется файл `manual_review_objects.sql`.
+
+---
+
+## Настройка конфигурации CLI (`migration.json`)
 
 ```json
 {
@@ -102,8 +110,8 @@ dotnet run --project DbMigrator.Cli -- --config migration.json
     "MaxParallelTables": 4,
     "SchemaOnly": false
   },
-  "IncludeTables": [],
-  "ExcludeTables": [],
+  "IncludeTables":,
+  "ExcludeTables":,
   "MigrateProgrammables": true,
   "OutputReportDirectory": "./MigrationReports"
 }
@@ -112,35 +120,26 @@ dotnet run --project DbMigrator.Cli -- --config migration.json
 #### Описание параметров
 - **`Source` и `Target`** — настройки подключения к исходной и целевой базам данных:
   - `EngineType`: тип СУБД (`"MsSql"`, `"PostgreSql"` или `"MySql"`).
-  - `Host`: адрес сервера или имя экземпляра (в JSON обратный слэш нужно удваивать: `"SERVER\\SQLEXPRESS"`).
+  - `Host`: адрес сервера или имя экземпляра (в JSON обратный слэш удваивается: `"SERVER\\SQLEXPRESS"`).
   - `Port`: порт подключения (`1433` для MS SQL, `5432` для PostgreSQL, `3306` для MySQL).
   - `Database`: имя базы данных.
-  - `UseWindowsAuth`: если `true` (только для MS SQL), используется Windows-аутентификация вместо `Username` / `Password`.
-  - `UseRawConnectionString` и `RawConnectionString`: если установить `true`, приложение подключится напрямую по указанной строке подключения.
+  - `UseWindowsAuth`: если `true` (только для MS SQL), используется Windows-аутентификация.
+  - `UseRawConnectionString` и `RawConnectionString`: прямое подключение по пользовательской строке.
 - **`Options`** — параметры миграции:
-  - `ConvertIdentifiersToSnakeCase`: приводить имена к `snake_case` (при переносе в PostgreSQL / MySQL) или `PascalCase` (при переносе в MS SQL).
+  - `ConvertIdentifiersToSnakeCase`: приводить имена к `snake_case` (для PostgreSQL / MySQL) или `PascalCase` (для MS SQL).
   - `TargetSchemaOverride`: целевая схема в PostgreSQL (по умолчанию `"public"`).
-  - `DropTablesIfExists`: пересоздавать таблицы в целевой БД (`DROP TABLE IF EXISTS`) перед переносом.
-  - `MaxParallelTables`: количество одновременно копируемых таблиц (рекомендуется от `2` до `8`).
-  - `SchemaOnly`: если `true`, переносится только структура (таблицы, ключи, индексы, код) без копирования данных.
-- **`IncludeTables` и `ExcludeTables`** — фильтрация таблиц (например, `["dbo.Orders", "Users"]`). Если `IncludeTables` пуст, переносятся все таблицы за исключением указанных в `ExcludeTables`.
-- **`MigrateProgrammables`** — переносить ли автоматически поддерживаемые `VIEW`, функции, процедуры и триггеры (`true` / `false`).
+  - `DropTablesIfExists`: пересоздавать таблицы (`DROP TABLE IF EXISTS`) перед переносом.
+  - `MaxParallelTables`: количество одновременно копируемых таблиц (от `1` до `8`).
+  - `SchemaOnly`: перенос только структуры и кода без копирования данных.
+- **`IncludeTables` и `ExcludeTables`** — фильтрация таблиц (например, `["dbo.Orders", "Users"]`).
+- **`MigrateProgrammables`** — автоматический перенос `VIEW`, функций, процедур и триггеров.
 - **`OutputReportDirectory`** — папка для сохранения файла `manual_review_objects.sql`.
 
 ---
 
-## Публикация автономных сборок (Self-Contained)
+## Публикация автономной сборки (Windows x64)
 
-Сборка в один исполняемый файл (не требует установки .NET Runtime на целевой машине):
-
-**Windows (x64):**
 ```bash
 dotnet publish DbMigrator.Desktop -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -o ./publish/win-x64/Desktop
 dotnet publish DbMigrator.Cli -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -o ./publish/win-x64/Cli
-```
-
-**Linux (x64):**
-```bash
-dotnet publish DbMigrator.Desktop -c Release -r linux-x64 --self-contained true -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -o ./publish/linux-x64/Desktop
-dotnet publish DbMigrator.Cli -c Release -r linux-x64 --self-contained true -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -o ./publish/linux-x64/Cli
 ```
