@@ -55,6 +55,27 @@ public class MySqlToTSqlTranslator : IProgrammabilityTranslator
         if (type == "VIEW")
         {
             var msView = _mapper.FormatIdentifier(obj.Name, options);
+
+            var asIdx = obj.Definition.IndexOf(" AS", StringComparison.OrdinalIgnoreCase);
+            if (asIdx > 0)
+            {
+                var rawSelect = obj.Definition[(asIdx + 3)..].Trim().TrimEnd(';');
+                if (SqlAstQueryRewriter.TryRewriteSelectQuery(
+                        rawSelect,
+                        DatabaseEngineType.MySql,
+                        DatabaseEngineType.MsSql,
+                        options,
+                        out var astSelect))
+                {
+                    return new ConvertedProgrammableObject(
+                        obj.Name,
+                        "VIEW",
+                        $"CREATE OR ALTER VIEW [dbo].{msView} AS\n{astSelect}",
+                        true);
+                }
+            }
+
+            // Резервный регулярный перевод
             var sql = Regex.Replace(obj.Definition,
                 @"CREATE\s+(?:OR\s+REPLACE\s+)?VIEW\s+`?[^`\s]+`?\s+AS",
                 $"CREATE OR ALTER VIEW [dbo].{msView} AS",
@@ -206,7 +227,37 @@ public class MySqlToTSqlTranslator : IProgrammabilityTranslator
             },
             RegexOptions.IgnoreCase);
 
-        // 4. Переводим выражения и заменяем @ErrMsg на ERROR_MESSAGE()
+        // 4. Прогоняем одиночные SELECT-запросы внутри процедуры через AST-реврайтер SqlParserCS
+        text = Regex.Replace(text,
+            @"(?m)^(\s*)(SELECT\b[\s\S]*?;)",
+            match =>
+            {
+                var prefixText = text[..match.Index];
+                int lastSemicolon = prefixText.LastIndexOf(';');
+                var currentStatementStart = lastSemicolon >= 0 ? prefixText[(lastSemicolon + 1)..] : prefixText;
+                if (Regex.IsMatch(currentStatementStart, @"\bINSERT\s+INTO\b", RegexOptions.IgnoreCase))
+                    return match.Value;
+
+                var indent = match.Groups[1].Value;
+                var selectStmt = match.Groups[2].Value;
+                if (Regex.IsMatch(selectStmt, @"\bINTO\b", RegexOptions.IgnoreCase))
+                    return match.Value;
+
+                if (SqlAstQueryRewriter.TryRewriteSelectQuery(
+                        selectStmt,
+                        DatabaseEngineType.MySql,
+                        DatabaseEngineType.MsSql,
+                        options,
+                        out var astSelect))
+                {
+                    return $"{indent}{astSelect};";
+                }
+
+                return match.Value;
+            },
+            RegexOptions.IgnoreCase);
+
+        // 5. Переводим оставшиеся выражения и заменяем @ErrMsg на ERROR_MESSAGE()
         text = TranslateMySqlExpressions(text, options);
         if (catchBlockSql != null)
         {
@@ -221,11 +272,11 @@ public class MySqlToTSqlTranslator : IProgrammabilityTranslator
             text = Regex.Replace(text, $@"(?<!#)\[{Regex.Escape(tmp)}\]", $"#{tmp}", RegexOptions.IgnoreCase);
         }
 
-        // 5. Циклы WHILE
+        // 6. Циклы WHILE
         text = Regex.Replace(text, @"\bWHILE\s+(.+?)\s+DO\b", "WHILE $1\nBEGIN", RegexOptions.IgnoreCase);
         text = Regex.Replace(text, @"\bEND\s+WHILE\s*;", "END;", RegexOptions.IgnoreCase);
 
-        // 6. Ветвления IF / ELSEIF / ELSE / END IF; (не трогая ELSE внутри CASE ... END!)
+        // 7. Ветвления IF / ELSEIF / ELSE / END IF; (не трогая ELSE внутри CASE ... END!)
         text = Regex.Replace(text, @"\bELSEIF\s+([\s\S]+?)\s+THEN\b", "END\nELSE IF $1\nBEGIN", RegexOptions.IgnoreCase);
         text = Regex.Replace(text, @"\bIF\s+([\s\S]+?)\s+THEN\b", "IF $1\nBEGIN", RegexOptions.IgnoreCase);
         text = Regex.Replace(text, @"\bEND\s+IF\s*;", "END;", RegexOptions.IgnoreCase);

@@ -107,38 +107,43 @@ public class PlPgSqlToTSqlTranslator : IProgrammabilityTranslator
 
     private ConvertedProgrammableObject ConvertView(ProgrammableObject obj, MigrationOptions options)
     {
-        var rawSql = obj.Definition;
-        bool hasUnsupported = Regex.IsMatch(rawSql, @"\b(?:UNNEST|ARRAY|JSONB?|GENERATE_SERIES)\b", RegexOptions.IgnoreCase);
-
         var msSchema = _mapper.FormatSchema(obj.SchemaName, options);
         var msView = _mapper.FormatIdentifier(obj.Name, options);
 
-        var sql = Regex.Replace(rawSql,
+        var asIdx = obj.Definition.IndexOf(" AS", StringComparison.OrdinalIgnoreCase);
+        if (asIdx > 0)
+        {
+            var rawSelect = obj.Definition[(asIdx + 3)..].Trim().TrimEnd(';');
+            if (SqlAstQueryRewriter.TryRewriteSelectQuery(
+                    rawSelect,
+                    DatabaseEngineType.PostgreSql,
+                    DatabaseEngineType.MsSql,
+                    options,
+                    out var astSelect))
+            {
+                return new ConvertedProgrammableObject(
+                    $"{obj.SchemaName}.{obj.Name}",
+                    "VIEW",
+                    $"CREATE OR ALTER VIEW {msSchema}.{msView} AS\n{astSelect}",
+                    true);
+            }
+        }
+
+        // Резервный регулярный перевод, если запрос не распарсился через AST
+        var sql = Regex.Replace(obj.Definition,
             @"CREATE\s+(?:OR\s+REPLACE\s+)?VIEW\s+(?:""?\w+""?\.)?""?\w+""?\s+AS",
             $"CREATE OR ALTER VIEW {msSchema}.{msView} AS",
             RegexOptions.IgnoreCase);
 
         sql = TranslateSqlExpressions(sql, options);
-
-        // LIMIT N -> TOP (N) в SELECT
-        sql = Regex.Replace(sql,
-            @"\bSELECT\b([\s\S]*?)\bLIMIT\s+(\d+)\s*;?\s*$",
-            "SELECT TOP ($2)$1",
-            RegexOptions.IgnoreCase);
-
+        sql = Regex.Replace(sql, @"\bSELECT\b([\s\S]*?)\bLIMIT\s+(\d+)\s*;?\s*$", "SELECT TOP ($2)$1", RegexOptions.IgnoreCase);
         sql = sql.Trim().TrimEnd(';');
 
-        return new ConvertedProgrammableObject(
-            $"{obj.SchemaName}.{obj.Name}",
-            "VIEW",
-            sql,
-            !hasUnsupported,
-            hasUnsupported ? "Использует массивы или JSONB PostgreSQL — требуется ручная адаптация." : null);
+        return new ConvertedProgrammableObject($"{obj.SchemaName}.{obj.Name}", "VIEW", sql, true);
     }
     private ConvertedProgrammableObject ConvertFunction(ProgrammableObject obj, MigrationOptions options)
     {
         var raw = obj.Definition;
-
         var headerMatch = Regex.Match(raw,
             @"CREATE\s+(?:OR\s+REPLACE\s+)?FUNCTION\s+(?:""?(\w+)""?\.)?""?(\w+)""?\s*\(([\s\S]*?)\)\s*RETURNS\s+(TABLE\s*\([\s\S]*?\)|[^\r\n]+)",
             RegexOptions.IgnoreCase);
@@ -148,74 +153,72 @@ public class PlPgSqlToTSqlTranslator : IProgrammabilityTranslator
         if (!headerMatch.Success || !bodyMatch.Success)
         {
             return new ConvertedProgrammableObject($"{obj.SchemaName}.{obj.Name}", "FUNCTION",
-                $"/*\n{raw}\n*/", false, "Не удалось разобрать заголовок или тело функции PL/pgSQL.");
+                $"/* Не удалось разобрать заголовок функции PL/pgSQL:\n{raw}\n*/", false,
+                "Сложный или нестандартный синтаксис CREATE FUNCTION.");
         }
 
         var msSchema = _mapper.FormatSchema(obj.SchemaName, options);
-        var msFuncName = _mapper.FormatIdentifier(obj.Name, options);
-        var msParams = ParsePgParameters(headerMatch.Groups[3].Value, options);
+        var msFunc = _mapper.FormatIdentifier(obj.Name, options);
+        var rawParamsStr = headerMatch.Groups[3].Value;
+        var msParams = ParsePgParameters(rawParamsStr, options);
+        var rawParamNames = ExtractPgParamNames(rawParamsStr);
         var returnClause = headerMatch.Groups[4].Value.Trim();
-        var bodyRaw = bodyMatch.Groups[2].Value;
+        var bodyRaw = Regex.Replace(bodyMatch.Groups[2].Value, @"(?m)^\s*#variable_conflict\s+\w+\s*$", "", RegexOptions.IgnoreCase);
 
-        bodyRaw = Regex.Replace(bodyRaw, @"(?m)^\s*#variable_conflict\s+\w+\s*$", "", RegexOptions.IgnoreCase);
-
-        // Если функция возвращает таблицу (RETURNS TABLE)
         if (returnClause.StartsWith("TABLE", StringComparison.OrdinalIgnoreCase))
         {
-            // Проверяем, состоит ли она из одного простого RETURN QUERY SELECT ... -> делаем Inline TVF
-            var singleQueryMatch = Regex.Match(bodyRaw,
-                @"^\s*BEGIN\s+RETURN\s+QUERY\s+([\s\S]+?);\s*END\s*;?\s*$",
-                RegexOptions.IgnoreCase);
-
-            if (singleQueryMatch.Success && !Regex.IsMatch(bodyRaw, @"\b(?:IF|WHILE|LOOP|TEMP|EXCEPTION)\b", RegexOptions.IgnoreCase))
+            var inlineMatch = Regex.Match(bodyRaw, @"^\s*BEGIN\s+RETURN\s+QUERY\s+([\s\S]+?)\s*;\s*END\s*;?\s*$", RegexOptions.IgnoreCase);
+            if (inlineMatch.Success && !Regex.IsMatch(inlineMatch.Groups[1].Value, @"\b(?:IF|WHILE|LOOP|DECLARE|EXCEPTION|CREATE\s+TEMP)\b", RegexOptions.IgnoreCase))
             {
-                var selectSql = singleQueryMatch.Groups[1].Value.Trim();
-                var wrapperMatch = Regex.Match(selectSql,
-                    @"^SELECT\s+[\s\S]+?\s+FROM\s*\(\s*([\s\S]+?)\s*\)\s+AS\s+_res$",
-                    RegexOptions.IgnoreCase);
-                if (wrapperMatch.Success)
-                    selectSql = wrapperMatch.Groups[1].Value.Trim();
-
-                selectSql = TranslateSqlExpressions(selectSql, options);
+                var rawSelect = inlineMatch.Groups[1].Value.Trim();
+                if (!SqlAstQueryRewriter.TryRewriteSelectQuery(rawSelect, DatabaseEngineType.PostgreSql, DatabaseEngineType.MsSql, options, out var selectSql))
+                {
+                    selectSql = TranslateSqlExpressions(rawSelect, options);
+                }
 
                 var sb = new StringBuilder();
-                sb.AppendLine($"CREATE OR ALTER FUNCTION {msSchema}.{msFuncName}({string.Join(", ", msParams)})");
+                sb.AppendLine($"CREATE OR ALTER FUNCTION {msSchema}.{msFunc}({string.Join(", ", msParams)})");
                 sb.AppendLine("RETURNS TABLE");
                 sb.AppendLine("AS");
                 sb.AppendLine("RETURN (");
                 sb.AppendLine(Indent(selectSql));
                 sb.AppendLine(");");
 
-                return new ConvertedProgrammableObject($"{obj.SchemaName}.{obj.Name}", "FUNCTION", sb.ToString(), true);
+                return new ConvertedProgrammableObject($"{obj.SchemaName}.{obj.Name}", "FUNCTION (TVF)", sb.ToString(), true);
             }
-
-            // Многострочная табличная функция (с IF, WHILE, TRY/CATCH, #temp) -> в MS SQL это PROCEDURE!
-            var procBody = TranslatePlPgSqlBlock(bodyRaw, options, isTableFunction: true);
-            var procSb = new StringBuilder();
-            procSb.AppendLine($"CREATE OR ALTER PROCEDURE {msSchema}.{msFuncName}");
-            if (msParams.Count > 0)
+            else
             {
-                procSb.AppendLine(Indent(string.Join(",\n", msParams)));
-            }
-            procSb.AppendLine("AS");
-            procSb.AppendLine("BEGIN");
-            procSb.AppendLine("    SET NOCOUNT ON;");
-            procSb.AppendLine(Indent(procBody));
-            procSb.AppendLine("END;");
+                if (!PlPgSqlNativeAstTranslator.TryTranslateRoutine(raw, DatabaseEngineType.MsSql, options, rawParamNames, out _, out _, out var procBody))
+                {
+                    procBody = TranslatePlPgSqlBlock(bodyRaw, options, isTableFunction: true);
+                }
 
-            return new ConvertedProgrammableObject($"{obj.SchemaName}.{obj.Name}", "PROCEDURE (из FUNC)", procSb.ToString(), true);
+                var sb = new StringBuilder();
+                sb.AppendLine($"CREATE OR ALTER PROCEDURE {msSchema}.{msFunc}");
+                if (msParams.Count != 0)
+                    sb.AppendLine(Indent(string.Join(",\n", msParams)));
+                sb.AppendLine("AS");
+                sb.AppendLine("BEGIN");
+                sb.AppendLine("    SET NOCOUNT ON;");
+                sb.AppendLine(Indent(procBody));
+                sb.AppendLine("END;");
+
+                return new ConvertedProgrammableObject($"{obj.SchemaName}.{obj.Name}", "PROCEDURE (из TVF)", sb.ToString(), true);
+            }
         }
 
-        // Скалярная функция
         var msReturnType = MapPgTypeToMsSql(returnClause);
-        var translatedBody = TranslatePlPgSqlBlock(bodyRaw, options, isTableFunction: false);
+        if (!PlPgSqlNativeAstTranslator.TryTranslateRoutine(raw, DatabaseEngineType.MsSql, options, rawParamNames, out _, out _, out var scalarBody))
+        {
+            scalarBody = TranslatePlPgSqlBlock(bodyRaw, options, isTableFunction: false);
+        }
 
         var scalarSb = new StringBuilder();
-        scalarSb.AppendLine($"CREATE OR ALTER FUNCTION {msSchema}.{msFuncName}({string.Join(", ", msParams)})");
+        scalarSb.AppendLine($"CREATE OR ALTER FUNCTION {msSchema}.{msFunc}({string.Join(", ", msParams)})");
         scalarSb.AppendLine($"RETURNS {msReturnType}");
         scalarSb.AppendLine("AS");
         scalarSb.AppendLine("BEGIN");
-        scalarSb.AppendLine(Indent(translatedBody));
+        scalarSb.AppendLine(Indent(scalarBody));
         scalarSb.AppendLine("END;");
 
         return new ConvertedProgrammableObject($"{obj.SchemaName}.{obj.Name}", "FUNCTION", scalarSb.ToString(), true);
@@ -224,7 +227,6 @@ public class PlPgSqlToTSqlTranslator : IProgrammabilityTranslator
     private ConvertedProgrammableObject ConvertProcedure(ProgrammableObject obj, MigrationOptions options)
     {
         var raw = obj.Definition;
-
         var headerMatch = Regex.Match(raw,
             @"CREATE\s+(?:OR\s+REPLACE\s+)?PROCEDURE\s+(?:""?(\w+)""?\.)?""?(\w+)""?\s*\(([\s\S]*?)\)",
             RegexOptions.IgnoreCase);
@@ -234,24 +236,29 @@ public class PlPgSqlToTSqlTranslator : IProgrammabilityTranslator
         if (!headerMatch.Success || !bodyMatch.Success)
         {
             return new ConvertedProgrammableObject($"{obj.SchemaName}.{obj.Name}", "PROCEDURE",
-                $"/*\n{raw}\n*/", false, "Не удалось разобрать заголовок или тело процедуры PL/pgSQL.");
+                $"/* Не удалось разобрать процедуру PL/pgSQL:\n{raw}\n*/", false,
+                "Сложный или нестандартный синтаксис CREATE PROCEDURE.");
         }
 
         var msSchema = _mapper.FormatSchema(obj.SchemaName, options);
-        var msProcName = _mapper.FormatIdentifier(obj.Name, options);
-        var msParams = ParsePgParameters(headerMatch.Groups[3].Value, options);
-        var translatedBody = TranslatePlPgSqlBlock(bodyMatch.Groups[2].Value, options, isTableFunction: false);
+        var msProc = _mapper.FormatIdentifier(obj.Name, options);
+        var rawParamsStr = headerMatch.Groups[3].Value;
+        var msParams = ParsePgParameters(rawParamsStr, options);
+        var rawParamNames = ExtractPgParamNames(rawParamsStr);
+
+        if (!PlPgSqlNativeAstTranslator.TryTranslateRoutine(raw, DatabaseEngineType.MsSql, options, rawParamNames, out _, out _, out var procBody))
+        {
+            procBody = TranslatePlPgSqlBlock(bodyMatch.Groups[2].Value, options, isTableFunction: false);
+        }
 
         var sb = new StringBuilder();
-        sb.AppendLine($"CREATE OR ALTER PROCEDURE {msSchema}.{msProcName}");
-        if (msParams.Count > 0)
-        {
+        sb.AppendLine($"CREATE OR ALTER PROCEDURE {msSchema}.{msProc}");
+        if (msParams.Count != 0)
             sb.AppendLine(Indent(string.Join(",\n", msParams)));
-        }
         sb.AppendLine("AS");
         sb.AppendLine("BEGIN");
         sb.AppendLine("    SET NOCOUNT ON;");
-        sb.AppendLine(Indent(translatedBody));
+        sb.AppendLine(Indent(procBody));
         sb.AppendLine("END;");
 
         return new ConvertedProgrammableObject($"{obj.SchemaName}.{obj.Name}", "PROCEDURE", sb.ToString(), true);
@@ -262,77 +269,78 @@ public class PlPgSqlToTSqlTranslator : IProgrammabilityTranslator
         MigrationOptions options,
         Dictionary<string, ProgrammableObject> triggerFuncs)
     {
-        // Парсим pg_get_triggerdef: CREATE TRIGGER name BEFORE/AFTER INSERT ON schema.table FOR EACH ROW EXECUTE FUNCTION schema.fn()
-        var m = Regex.Match(obj.Definition,
+        var raw = obj.Definition;
+        var m = Regex.Match(raw,
             @"CREATE\s+TRIGGER\s+""?(\w+)""?\s+(BEFORE|AFTER|INSTEAD\s+OF)\s+([\w\sOR]+?)\s+ON\s+(?:""?(\w+)""?\.)?""?(\w+)""?[\s\S]*?EXECUTE\s+(?:FUNCTION|PROCEDURE)\s+(?:""?(\w+)""?\.)?""?(\w+)""?\s*\(",
             RegexOptions.IgnoreCase);
 
         if (!m.Success)
         {
             return new ConvertedProgrammableObject($"{obj.SchemaName}.{obj.Name}", "TRIGGER",
-                $"/*\n{obj.Definition}\n*/", false, "Не удалось разобрать определение триггера PostgreSQL.");
+                $"/* Не удалось разобрать CREATE TRIGGER:\n{raw}\n*/", false,
+                "Нестандартное определение триггера PostgreSQL.");
         }
 
-        var trgName = m.Groups[1].Value;
-        var timing = m.Groups[2].Value.ToUpperInvariant().Contains("INSTEAD") ? "INSTEAD OF" : "AFTER";
-        var eventsRaw = m.Groups[3].Value;
-        var tableSchema = string.IsNullOrWhiteSpace(m.Groups[4].Value) ? obj.SchemaName : m.Groups[4].Value;
-        var tableName = m.Groups[5].Value;
-        var funcSchema = string.IsNullOrWhiteSpace(m.Groups[6].Value) ? obj.SchemaName : m.Groups[6].Value;
+        var trgName = _mapper.FormatIdentifier(m.Groups[1].Value, options);
+        var timingRaw = m.Groups[2].Value.ToUpperInvariant();
+        var eventsRaw = m.Groups[3].Value.ToUpperInvariant();
+        var tblSchema = _mapper.FormatSchema(string.IsNullOrWhiteSpace(m.Groups[4].Value) ? obj.SchemaName : m.Groups[4].Value, options);
+        var tblName = _mapper.FormatIdentifier(m.Groups[5].Value, options);
+        var funcSchema = m.Groups[6].Value;
         var funcName = m.Groups[7].Value;
 
-        var msSchema = _mapper.FormatSchema(tableSchema, options);
-        var msTable = _mapper.FormatIdentifier(tableName, options);
-        var msTrgName = _mapper.FormatIdentifier(trgName, options);
-
-        var events = Regex.Split(eventsRaw, @"\bOR\b", RegexOptions.IgnoreCase)
-            .Select(e => e.Trim().ToUpperInvariant())
-            .Where(e => e is "INSERT" or "UPDATE" or "DELETE");
-
-        triggerFuncs.TryGetValue($"{funcSchema}.{funcName}", out var fnObj);
+        ProgrammableObject? fnObj = null;
+        if (!string.IsNullOrWhiteSpace(funcSchema))
+            triggerFuncs.TryGetValue($"{funcSchema}.{funcName}", out fnObj);
         fnObj ??= triggerFuncs.GetValueOrDefault(funcName);
 
         if (fnObj == null)
         {
             return new ConvertedProgrammableObject($"{obj.SchemaName}.{obj.Name}", "TRIGGER",
-                $"/*\n{obj.Definition}\n*/", false, $"Не найдена триггерная функция {funcName}.");
+                $"/* Не найдена триггерная функция {funcName} для триггера {obj.Name}:\n{raw}\n*/", false,
+                $"Триггерная функция '{funcName}' не найдена в списке объектов.");
         }
 
         var bodyMatch = Regex.Match(fnObj.Definition, @"AS\s+\$([^$]*)\$([\s\S]*?)\$\1\$", RegexOptions.IgnoreCase);
-        var rawBody = bodyMatch.Success ? bodyMatch.Groups[2].Value : "";
+        if (!bodyMatch.Success)
+        {
+            return new ConvertedProgrammableObject($"{obj.SchemaName}.{obj.Name}", "TRIGGER",
+                $"/* Не удалось извлечь тело функции {funcName}:\n{fnObj.Definition}\n*/", false,
+                "Не удалось прочитать тело триггерной функции.");
+        }
 
-        // Убираем RETURN COALESCE(NEW, OLD); / RETURN NEW;
-        rawBody = Regex.Replace(rawBody, @"\bRETURN\s+(?:COALESCE\s*\(\s*NEW\s*,\s*OLD\s*\)|NEW|OLD)\s*;", "", RegexOptions.IgnoreCase);
+        if (!PlPgSqlNativeAstTranslator.TryTranslateRoutine(fnObj.Definition, DatabaseEngineType.MsSql, options, Array.Empty<string>(), out _, out _, out var translatedBody))
+        {
+            var fnBody = Regex.Replace(bodyMatch.Groups[2].Value, @"\bRETURN\s+(?:COALESCE\s*\(\s*NEW\s*,\s*OLD\s*\)|NEW|OLD)\s*;", "", RegexOptions.IgnoreCase);
+            translatedBody = TranslatePlPgSqlBlock(fnBody, options, isTableFunction: false);
+        }
 
-        var translatedBody = TranslatePlPgSqlBlock(rawBody, options, isTableFunction: false);
-
-        // Переводим присваивания NEW.[Col] := expr; в UPDATE t SET [Col] = expr FROM [dbo].[Table] t INNER JOIN inserted i ON t.[Id] = i.[Id];
         var newAssignments = new List<string>();
         translatedBody = Regex.Replace(translatedBody,
-            @"SET\s+NEW\.(\[[^\]]+\])\s*=\s*([^;]+);",
+            @"SET\s+inserted\.(\[[^\]]+\])\s*=\s*([^;]+);",
             match =>
             {
-                var col = match.Groups[1].Value;
-                var val = match.Groups[2].Value.Trim();
-                newAssignments.Add($"t.{col} = {val}");
+                newAssignments.Add($"t.{match.Groups[1].Value} = {match.Groups[2].Value.Trim()}");
                 return string.Empty;
             },
             RegexOptions.IgnoreCase);
 
-        if (newAssignments.Count > 0)
+        if (newAssignments.Count != 0)
         {
             var pkCol = _mapper.FormatIdentifier("id", options);
-            var updateStmt = $"UPDATE t\nSET {string.Join(", ", newAssignments)}\nFROM {msSchema}.{msTable} t\nINNER JOIN inserted i ON t.{pkCol} = i.{pkCol};";
-            translatedBody = (updateStmt + "\n" + translatedBody).Trim();
+            var updateStmt = $"UPDATE t\nSET {string.Join(", ", newAssignments)}\nFROM {tblSchema}.{tblName} t\nINNER JOIN inserted i ON t.{pkCol} = i.{pkCol};";
+            translatedBody = $"{updateStmt}\n{translatedBody}".Trim();
         }
 
-        translatedBody = Regex.Replace(translatedBody, @"\bNEW\.", "inserted.", RegexOptions.IgnoreCase);
-        translatedBody = Regex.Replace(translatedBody, @"\bOLD\.", "deleted.", RegexOptions.IgnoreCase);
+        string msTiming = timingRaw.Contains("INSTEAD") ? "INSTEAD OF" : "AFTER";
+        var eventsList = Regex.Split(eventsRaw, @"\bOR\b")
+            .Select(e => e.Trim())
+            .Where(e => e is "INSERT" or "UPDATE" or "DELETE");
 
         var sb = new StringBuilder();
-        sb.AppendLine($"CREATE OR ALTER TRIGGER {msSchema}.{msTrgName}");
-        sb.AppendLine($"ON {msSchema}.{msTable}");
-        sb.AppendLine($"{timing} {string.Join(", ", events)}");
+        sb.AppendLine($"CREATE OR ALTER TRIGGER {tblSchema}.{trgName}");
+        sb.AppendLine($"ON {tblSchema}.{tblName}");
+        sb.AppendLine($"{msTiming} {string.Join(", ", eventsList)}");
         sb.AppendLine("AS");
         sb.AppendLine("BEGIN");
         sb.AppendLine("    SET NOCOUNT ON;");
@@ -341,32 +349,61 @@ public class PlPgSqlToTSqlTranslator : IProgrammabilityTranslator
 
         return new ConvertedProgrammableObject($"{obj.SchemaName}.{obj.Name}", "TRIGGER", sb.ToString(), true);
     }
-    private string TranslatePlPgSqlBlock(string rawBody, MigrationOptions options, bool isTableFunction)
+
+    private static List<string> ExtractPgParamNames(string rawParams)
+    {
+        var names = new List<string>();
+        if (string.IsNullOrWhiteSpace(rawParams)) return names;
+
+        foreach (var part in SplitTopLevelCommas(rawParams))
+        {
+            var m = Regex.Match(part.Trim(), @"^(?:(?:INOUT|OUT|IN|VARIADIC)\s+)?([a-zA-Z_]\w*)\s+", RegexOptions.IgnoreCase);
+            if (m.Success)
+                names.Add(m.Groups[1].Value);
+        }
+        return names;
+    }
+
+    private static List<string> SplitTopLevelCommas(string input)
+    {
+        var parts = new List<string>();
+        int depth = 0, start = 0;
+        for (int i = 0; i != input.Length; i++)
+        {
+            if (input[i] == '(') depth++;
+            else if (input[i] == ')') depth--;
+            else if (input[i] == ',' && depth == 0)
+            {
+                parts.Add(input[start..i]);
+                start = i + 1;
+            }
+        }
+        parts.Add(input[start..]);
+        return parts;
+    }
+
+    private string TranslatePlPgSqlBlock(string rawBody, MigrationOptions options, bool isTableFunction = false)
     {
         var text = rawBody.Trim();
+        var result = new StringBuilder();
         var varsMap = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
 
+        // 1. Блок DECLARE -> DECLARE @Var Type = Default;
         var declareMatch = Regex.Match(text, @"^\s*DECLARE\b([\s\S]*?)\bBEGIN\b", RegexOptions.IgnoreCase);
-        var tsqlDecls = new List<string>();
-
         if (declareMatch.Success)
         {
-            var declSection = declareMatch.Groups[1].Value;
-            foreach (var line in declSection.Split(';', StringSplitOptions.RemoveEmptyEntries))
+            var declLines = declareMatch.Groups[1].Value.Split(';', StringSplitOptions.RemoveEmptyEntries);
+            foreach (var line in declLines)
             {
-                var clean = line.Trim();
-                if (string.IsNullOrEmpty(clean)) continue;
-
-                var m = Regex.Match(clean, @"^([a-zA-Z_]\w*)\s+([a-zA-Z0-9_\s\(\),]+?)(?:\s*:=\s*(.+))?$", RegexOptions.IgnoreCase);
+                var m = Regex.Match(line.Trim(), @"^([a-zA-Z_]\w*)\s+([a-zA-Z0-9_\s\(\),]+?)(?:\s*:=\s*(.+))?$", RegexOptions.IgnoreCase);
                 if (m.Success)
                 {
                     var pgVar = m.Groups[1].Value;
                     var tsVar = NormalizePgVarToTSql(pgVar, options);
                     varsMap[pgVar] = tsVar;
-
                     var tsType = MapPgTypeToMsSql(m.Groups[2].Value.Trim());
                     var defVal = m.Groups[3].Success ? $" = {TranslateSqlExpressions(m.Groups[3].Value.Trim(), options, varsMap)}" : "";
-                    tsqlDecls.Add($"DECLARE {tsVar} {tsType}{defVal};");
+                    result.AppendLine($"DECLARE {tsVar} {tsType}{defVal};");
                 }
             }
             text = text[declareMatch.Length..];
@@ -378,45 +415,49 @@ public class PlPgSqlToTSqlTranslator : IProgrammabilityTranslator
 
         text = Regex.Replace(text, @"\bEND\s*;?\s*$", "", RegexOptions.IgnoreCase).Trim();
 
-        // 1. Временные таблицы CREATE TEMP TABLE (до общего перевода выражений, чтобы не портить типы колонок)
+        // 2. Обработка исключений BEGIN ... EXCEPTION WHEN OTHERS THEN ... END; -> TRY ... CATCH
+        if (Regex.IsMatch(text, @"\bEXCEPTION\s+WHEN\s+OTHERS\s+THEN\b", RegexOptions.IgnoreCase))
+        {
+            text = Regex.Replace(text,
+                @"\bBEGIN\b([\s\S]*?)\bEXCEPTION\s+WHEN\s+OTHERS\s+THEN\b([\s\S]*?)\bEND\s*;",
+                m => $"BEGIN TRY\n{m.Groups[1].Value.Trim()}\nEND TRY\nBEGIN CATCH\n{m.Groups[2].Value.Trim()}\nEND CATCH;",
+                RegexOptions.IgnoreCase);
+        }
+
+        // 3. Временные таблицы CREATE TEMP TABLE tmp (...) ON COMMIT DROP; -> CREATE TABLE #Tmp (...);
         text = Regex.Replace(text,
             @"CREATE\s+(?:TEMP|TEMPORARY)\s+TABLE\s+""?(\w+)""?\s*\(([\s\S]*?)\)\s*(?:ON\s+COMMIT\s+DROP)?\s*;",
             m =>
             {
-                var tmpName = "#" + MsSqlTypeMapper.ToPascalCase(m.Groups[1].Value);
+                var tmpName = $"#{MsSqlTypeMapper.ToPascalCase(m.Groups[1].Value)}";
                 var cols = TranslateTempTableColumns(m.Groups[2].Value, options);
                 return $"CREATE TABLE {tmpName} ({cols});";
             },
             RegexOptions.IgnoreCase);
 
-        // 2. Переводим выражения и функции
-        text = TranslateSqlExpressions(text, options, varsMap);
+        text = Regex.Replace(text, @"DROP\s+TABLE\s+IF\s+EXISTS\s+""?(\w+)""?\s*;",
+            m => $"DROP TABLE IF EXISTS #{MsSqlTypeMapper.ToPascalCase(m.Groups[1].Value)};", RegexOptions.IgnoreCase);
 
-        // 3. Присваивания var := expr -> SET @Var = expr
-        text = Regex.Replace(text, @"(?m)^(\s*)(@[a-zA-Z_]\w*|NEW\.\[[^\]]+\])\s*:=\s*([^;]+);", "$1SET $2 = $3;");
+        // 4. Присваивания var := expr; -> SET @Var = expr;
+        text = Regex.Replace(text, @"(?m)^(\s*)([a-zA-Z_]\w*)\s*:=\s*([^;]+);", m =>
+        {
+            var indent = m.Groups[1].Value;
+            var vName = m.Groups[2].Value;
+            var tsVar = varsMap.TryGetValue(vName, out var mapped) ? mapped : NormalizePgVarToTSql(vName, options);
+            var expr = TranslateSqlExpressions(m.Groups[3].Value.Trim(), options, varsMap);
+            return $"{indent}SET {tsVar} = {expr};";
+        });
 
-        // 4. Циклы WHILE
-        text = Regex.Replace(text, @"\bWHILE\s+(.+?)\s+LOOP\b", "WHILE $1\nBEGIN", RegexOptions.IgnoreCase);
+        // 5. Циклы WHILE cond LOOP ... END LOOP; -> WHILE cond BEGIN ... END;
+        text = Regex.Replace(text, @"\bWHILE\s+(.+?)\s+LOOP\b", m =>
+            $"WHILE {TranslateSqlExpressions(m.Groups[1].Value, options, varsMap)}\nBEGIN", RegexOptions.IgnoreCase);
         text = Regex.Replace(text, @"\bEND\s+LOOP\s*;", "END;", RegexOptions.IgnoreCase);
 
-        // 5. Сначала обрабатываем EXCEPTION WHEN OTHERS THEN -> BEGIN TRY ... END TRY BEGIN CATCH ... END CATCH
-        // (снимая внутреннюю обёртку BEGIN ... END;, которую Postgres ставит вокруг блока с EXCEPTION)
-        if (Regex.IsMatch(text, @"\bEXCEPTION\s+WHEN\s+OTHERS\s+THEN\b", RegexOptions.IgnoreCase))
-        {
-            text = Regex.Replace(text,
-                @"\bBEGIN\b([\s\S]*?)\bEXCEPTION\s+WHEN\s+OTHERS\s+THEN\b([\s\S]*?)\bEND\s*;",
-                m =>
-                {
-                    var tryPart = Indent(m.Groups[1].Value.Trim());
-                    var catchPart = Indent(m.Groups[2].Value.Trim());
-                    return $"BEGIN TRY\n{tryPart}\nEND TRY\nBEGIN CATCH\n{catchPart}\nEND CATCH;";
-                },
-                RegexOptions.IgnoreCase);
-        }
-
         // 6. Ветвления IF / ELSEIF / ELSIF / ELSE / END IF; (не трогая ELSE внутри CASE ... END!)
-        text = Regex.Replace(text, @"\bELS(?:E\s*)?IF\s+([\s\S]+?)\s+THEN\b", "END\nELSE IF $1\nBEGIN", RegexOptions.IgnoreCase);
-        text = Regex.Replace(text, @"\bIF\s+([\s\S]+?)\s+THEN\b", "IF $1\nBEGIN", RegexOptions.IgnoreCase);
+        text = Regex.Replace(text, @"\bELS(?:E\s*)?IF\s+([\s\S]+?)\s+THEN\b", m =>
+            $"END\nELSE IF {TranslateSqlExpressions(m.Groups[1].Value, options, varsMap)}\nBEGIN", RegexOptions.IgnoreCase);
+        text = Regex.Replace(text, @"\bIF\s+([\s\S]+?)\s+THEN\b", m =>
+            $"IF {TranslateSqlExpressions(m.Groups[1].Value, options, varsMap)}\nBEGIN", RegexOptions.IgnoreCase);
         text = Regex.Replace(text, @"\bEND\s+IF\s*;", "END;", RegexOptions.IgnoreCase);
 
         var blockStack = new Stack<string>();
@@ -433,7 +474,7 @@ public class PlPgSqlToTSqlTranslator : IProgrammabilityTranslator
             if (upper == "ELSE")
             {
                 if (blockStack.Count > 0 && blockStack.Peek() == "CASE")
-                    return token; // ELSE внутри CASE оставляем как ELSE
+                    return token;
                 return "END\nELSE\nBEGIN";
             }
             if (upper == "END")
@@ -445,19 +486,21 @@ public class PlPgSqlToTSqlTranslator : IProgrammabilityTranslator
             return token;
         }, RegexOptions.IgnoreCase);
 
-        // 7. Разворачиваем RETURN QUERY SELECT _res.col FROM (INNER_SELECT) AS _res; -> INNER_SELECT;
+        // 7. Разворачиваем RETURN QUERY SELECT ... с приоритетом AST-реврайтера
         text = Regex.Replace(text,
-            @"RETURN\s+QUERY\s+SELECT\s+[\s\S]+?\s+FROM\s*\(\s*([\s\S]+?)\s*\)\s+AS\s+_res\s*;",
-            "$1;",
+            @"RETURN\s+QUERY\s+(?:SELECT\s+[\s\S]+?\s+FROM\s*\(\s*([\s\S]+?)\s*\)\s+AS\s+_res|([\s\S]+?))\s*;",
+            m =>
+            {
+                var rawQuery = m.Groups[1].Success ? m.Groups[1].Value.Trim() : m.Groups[2].Value.Trim();
+                if (SqlAstQueryRewriter.TryRewriteSelectQuery(rawQuery, DatabaseEngineType.PostgreSql, DatabaseEngineType.MsSql, options, out var astQuery))
+                    return astQuery + ";";
+                return TranslateSqlExpressions(rawQuery, options, varsMap) + ";";
+            },
             RegexOptions.IgnoreCase);
 
-        text = Regex.Replace(text, @"\bRETURN\s+QUERY\s+", "", RegexOptions.IgnoreCase);
+        // 8. Оставшиеся SQL-выражения и запросы
+        text = TranslateSqlExpressions(text, options, varsMap);
 
-        var result = new StringBuilder();
-        if (tsqlDecls.Count > 0)
-        {
-            foreach (var d in tsqlDecls) result.AppendLine(d);
-        }
         result.Append(text);
         return result.ToString().Trim();
     }

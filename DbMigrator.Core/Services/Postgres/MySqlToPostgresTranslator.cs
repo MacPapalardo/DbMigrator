@@ -66,6 +66,26 @@ public class MySqlToPostgresTranslator : IProgrammabilityTranslator
         var pgSchema = _mapper.FormatSchema("public", options);
         var pgView = _mapper.FormatIdentifier(obj.Name, options);
 
+        var asIdx = obj.Definition.IndexOf(" AS", StringComparison.OrdinalIgnoreCase);
+        if (asIdx > 0)
+        {
+            var rawSelect = obj.Definition[(asIdx + 3)..].Trim().TrimEnd(';');
+            if (SqlAstQueryRewriter.TryRewriteSelectQuery(
+                    rawSelect,
+                    DatabaseEngineType.MySql,
+                    DatabaseEngineType.PostgreSql,
+                    options,
+                    out var astSelect))
+            {
+                return new ConvertedProgrammableObject(
+                    obj.Name,
+                    "VIEW",
+                    $"CREATE OR REPLACE VIEW {pgSchema}.{pgView} AS\n{astSelect};",
+                    true);
+            }
+        }
+
+        // Резервный регулярный перевод
         var sql = Regex.Replace(obj.Definition,
             @"CREATE\s+(?:OR\s+REPLACE\s+)?VIEW\s+`?[^`\s]+`?\s+AS",
             $"CREATE OR REPLACE VIEW {pgSchema}.{pgView} AS",
@@ -124,7 +144,6 @@ public class MySqlToPostgresTranslator : IProgrammabilityTranslator
         var pgParams = ParseMySqlParams(m.Groups[2].Value, options);
         var (decls, body) = TranslateRoutineBody(obj.Definition[(bodyIdx + 5)..], options);
 
-        // 1. Очищаем случайные префиксы "public". перед типами данных (включая типы в кавычках "varchar") и "v_err_msg"
         body = Regex.Replace(body, @"""public""\.""?(varchar|numeric|integer|bigint|text|boolean|date|timestamp)""?", "$1", RegexOptions.IgnoreCase);
         body = Regex.Replace(body, @"""v_err_msg""", "SQLERRM", RegexOptions.IgnoreCase);
 
@@ -132,10 +151,8 @@ public class MySqlToPostgresTranslator : IProgrammabilityTranslator
 
         if (hasResultSelect)
         {
-            // Извлекаем список возвращаемых колонок из последнего SELECT ... FROM (...) AS "_res" или обычного SELECT
             var returnCols = ExtractReturnColumnsFromBody(body, options);
 
-            // Оборачиваем SELECT-запросы, возвращающие результат, в RETURN QUERY
             var funcBody = Regex.Replace(body,
                 @"(?m)^(\s*)(SELECT\b[\s\S]*?;)",
                 match =>
@@ -151,21 +168,28 @@ public class MySqlToPostgresTranslator : IProgrammabilityTranslator
                     if (Regex.IsMatch(selectStmt, @"\bINTO\b", RegexOptions.IgnoreCase))
                         return match.Value;
 
-                    // Разворачиваем внутреннюю обёртку AS "_res", если она была
                     var innerMatch = Regex.Match(selectStmt,
                         @"^SELECT\s+[\s\S]+?\s+FROM\s*\(\s*([\s\S]+?)\s*\)\s+AS\s+""_res""\s*;$",
                         RegexOptions.IgnoreCase);
                     if (innerMatch.Success)
                         selectStmt = innerMatch.Groups[1].Value.Trim() + ";";
 
-                    // Снимаем лишние внешние скобки ( SELECT ... );
                     var trimmedSelect = selectStmt.Trim().TrimEnd(';').Trim();
                     while (trimmedSelect.StartsWith('(') && trimmedSelect.EndsWith(')'))
                     {
                         trimmedSelect = trimmedSelect[1..^1].Trim();
                     }
 
-                    // Добавляем ::text к каждому выражению в списке SELECT
+                    if (SqlAstQueryRewriter.TryRewriteSelectQuery(
+                            trimmedSelect,
+                            DatabaseEngineType.MySql,
+                            DatabaseEngineType.PostgreSql,
+                            options,
+                            out var astSelect))
+                    {
+                        trimmedSelect = astSelect;
+                    }
+
                     var selectWithCasts = AddTextCastsToSelect(trimmedSelect);
                     return $"{indent}RETURN QUERY {selectWithCasts};";
                 },

@@ -1,6 +1,9 @@
-﻿using DbMigrator.Core.Models;
+﻿using DbMigrator.Core.Abstractions;
+using DbMigrator.Core.Models;
 using DbMigrator.Core.Services.Postgres;
 using Microsoft.Data.SqlClient;
+using Microsoft.SqlServer.TransactSql.ScriptDom;
+using MySqlConnector;
 using Npgsql;
 
 namespace DbMigrator.Core.Services;
@@ -18,43 +21,75 @@ public class MigrationEngine
         string sourceConnectionString,
         DatabaseEngineType targetEngine,
         string targetConnectionString,
-        IReadOnlyList<TableMetadata> tablesToMigrate,
-        IReadOnlyList<ConvertedProgrammableObject> selectedAutoObjects,
-        IReadOnlyList<ConvertedProgrammableObject> skippedManualObjects,
+        IReadOnlyList<TableMetadata> selectedTables,
+        IReadOnlyList<ConvertedProgrammableObject> autoDeployObjects,
+        IReadOnlyList<ConvertedProgrammableObject> initialManualReviewObjects,
         MigrationOptions options,
         IProgress<MigrationProgress>? progress = null,
         CancellationToken ct = default)
     {
         var pipeline = MigrationProviderFactory.CreatePipeline(sourceEngine, targetEngine);
+        var manualReviewList = new List<ConvertedProgrammableObject>(initialManualReviewObjects);
         var logs = new List<string>();
-        var manualObjects = new List<ConvertedProgrammableObject>(skippedManualObjects);
-        int totalTables = tablesToMigrate.Count;
+        int totalTables = selectedTables.Count;
         int completedTables = 0;
 
-        // 1. ФАЗА 1: Создание схем, таблиц и PK
-        progress?.Report(new MigrationProgress
+        void AddLog(string msg)
         {
-            CurrentPhase = "Фаза 1: Структура",
-            TotalTables = totalTables,
-            Message = $"Создаем схемы, таблицы и первичные ключи в {targetEngine}..."
-        });
-
-        var preDataSql = pipeline.TargetDdlGenerator.GeneratePreDataScript(tablesToMigrate, options);
-        if (!string.IsNullOrWhiteSpace(preDataSql))
-        {
-            await ExecuteTargetScriptAsync(targetEngine, targetConnectionString, preDataSql, ct);
-            logs.Add($"Создано таблиц: {totalTables}");
+            lock (logs)
+            {
+                logs.Add($"[{DateTime.Now:HH:mm:ss}] {msg}");
+            }
         }
 
-        // 2. ФАЗА 2: Перенос данных
+        AddLog($"Запуск миграции {sourceEngine} ➔ {targetEngine}. Таблиц: {totalTables}, объектов: {autoDeployObjects.Count}.");
+
+        // =========================================================================
+        // ФАЗА 1: Схемы, таблицы, IDENTITY, вычисляемые колонки и PRIMARY KEY
+        // =========================================================================
+        progress?.Report(new MigrationProgress
+        {
+            CurrentPhase = "Фаза 1/4: Создание структуры таблиц",
+            TotalTables = totalTables,
+            CompletedTables = 0,
+            Message = $"Генерация и выполнение Pre-Data DDL в {targetEngine}..."
+        });
+
+        var preDataSql = pipeline.TargetDdlGenerator.GeneratePreDataScript(selectedTables, options);
+        await ExecuteTargetScriptAsync(targetEngine, targetConnectionString, preDataSql, ct);
+        AddLog("Фаза 1/4 завершена: схемы, таблицы и Primary Keys успешно созданы.");
+
+        // =========================================================================
+        // ФАЗА 2: Потоковая загрузка данных (пропускается при SchemaOnly)
+        // =========================================================================
         if (!options.SchemaOnly && totalTables > 0)
         {
+            progress?.Report(new MigrationProgress
+            {
+                CurrentPhase = "Фаза 2/4: Копирование данных",
+                TotalTables = totalTables,
+                CompletedTables = 0,
+                Message = $"Запуск потоковой загрузки ({options.MaxParallelTables} потоков)..."
+            });
+
             using var semaphore = new SemaphoreSlim(Math.Max(1, options.MaxParallelTables));
-            var transferTasks = tablesToMigrate.Select(async table =>
+            var transferTasks = selectedTables.Select(async table =>
             {
                 await semaphore.WaitAsync(ct);
                 try
                 {
+                    ct.ThrowIfCancellationRequested();
+
+                    progress?.Report(new MigrationProgress
+                    {
+                        CurrentPhase = "Фаза 2/4: Копирование данных",
+                        CurrentTable = table.FullName,
+                        CompletedTables = completedTables,
+                        TotalTables = totalTables,
+                        CurrentTableEstimatedRows = table.EstimatedRowCount,
+                        Message = $"Копируется {table.FullName} (~{table.EstimatedRowCount:N0} строк)..."
+                    });
+
                     long rows = await pipeline.BulkTransfer.TransferTableAsync(
                         sourceEngine,
                         sourceConnectionString,
@@ -65,27 +100,29 @@ public class MigrationEngine
                         {
                             progress?.Report(new MigrationProgress
                             {
-                                CurrentPhase = "Фаза 2: Данные",
+                                CurrentPhase = "Фаза 2/4: Копирование данных",
                                 CurrentTable = table.FullName,
-                                CompletedTables = Volatile.Read(ref completedTables),
+                                CompletedTables = completedTables,
                                 TotalTables = totalTables,
                                 CurrentTableRowsCopied = rowsCopied,
                                 CurrentTableEstimatedRows = table.EstimatedRowCount,
-                                Message = $"[{table.FullName}] Скопировано строк: {rowsCopied:N0}..."
+                                Message = $"{table.FullName}: загружено {rowsCopied:N0} строк..."
                             });
                         },
                         ct);
 
                     int done = Interlocked.Increment(ref completedTables);
-                    lock (logs) logs.Add($"Таблица {table.FullName}: перенесено {rows:N0} строк.");
+                    AddLog($"Таблица {table.FullName}: перенесено {rows:N0} строк.");
 
                     progress?.Report(new MigrationProgress
                     {
-                        CurrentPhase = "Фаза 2: Данные",
+                        CurrentPhase = "Фаза 2/4: Копирование данных",
                         CurrentTable = table.FullName,
                         CompletedTables = done,
                         TotalTables = totalTables,
-                        Message = $"Завершена таблица {table.FullName} ({done}/{totalTables})"
+                        CurrentTableRowsCopied = rows,
+                        CurrentTableEstimatedRows = rows,
+                        Message = $"Завершена таблица {table.FullName} ({rows:N0} строк)."
                     });
                 }
                 finally
@@ -95,62 +132,86 @@ public class MigrationEngine
             });
 
             await Task.WhenAll(transferTasks);
+            AddLog("Фаза 2/4 завершена: копирование данных выполнено.");
         }
         else if (options.SchemaOnly)
         {
-            logs.Add("Перенос данных пропущен (выбран режим «Только структура»).");
+            AddLog("Фаза 2/4 пропущена (выбран режим «Только структура»).");
+            progress?.Report(new MigrationProgress
+            {
+                CurrentPhase = "Фаза 2/4: Копирование данных",
+                TotalTables = totalTables,
+                CompletedTables = totalTables,
+                Message = "Режим «Только структура»: перенос данных пропущен."
+            });
         }
-
-        // 3. ФАЗА 3: Индексы, внешние ключи и синхронизация IDENTITY
+        // =========================================================================
+        // ФАЗА 3: Индексы, внешние ключи и выравнивание автоинкрементов
+        // =========================================================================
         progress?.Report(new MigrationProgress
         {
-            CurrentPhase = "Фаза 3: Индексы и FK",
-            CompletedTables = totalTables,
+            CurrentPhase = "Фаза 3/4: Индексы, FK и последовательности",
             TotalTables = totalTables,
-            Message = "Создаем вторичные индексы и внешние ключи..."
+            CompletedTables = totalTables,
+            Message = "Построение индексов, связей и синхронизация автоинкрементов..."
         });
 
-        var postDataSql = pipeline.TargetDdlGenerator.GeneratePostDataScript(tablesToMigrate, options);
-        if (!string.IsNullOrWhiteSpace(postDataSql))
+        var postDataSql = pipeline.TargetDdlGenerator.GeneratePostDataScript(selectedTables, options);
+        await ExecuteTargetScriptAsync(targetEngine, targetConnectionString, postDataSql, ct);
+        AddLog("Фаза 3/4: вторичные индексы и внешние ключи построены.");
+
+        if (!options.SchemaOnly && totalTables > 0)
         {
-            await ExecuteTargetScriptAsync(targetEngine, targetConnectionString, postDataSql, ct);
-            logs.Add("Вторичные индексы и внешние ключи успешно созданы.");
+            await pipeline.BulkTransfer.SyncIdentityAsync(targetConnectionString, selectedTables, options, ct);
+            AddLog("Фаза 3/4: счётчики автоинкрементов синхронизированы.");
         }
 
-        if (!options.SchemaOnly)
-        {
-            await pipeline.BulkTransfer.SyncIdentityAsync(targetConnectionString, tablesToMigrate, options, ct);
-            logs.Add("Счетчики автоинкремента (IDENTITY / SEQUENCE) синхронизированы.");
-        }
-
-        // 4. ФАЗА 4: Автоматический перенос выбранных Views, процедур и функций
+        // =========================================================================
+        // ФАЗА 4: AST-валидация и авто-накатка программных объектов
+        // =========================================================================
         int deployedCount = 0;
-        if (selectedAutoObjects.Count > 0)
+        if (autoDeployObjects.Count > 0)
         {
             progress?.Report(new MigrationProgress
             {
-                CurrentPhase = "Фаза 4: Views и код",
-                CompletedTables = totalTables,
+                CurrentPhase = "Фаза 4/4: Представления, функции и процедуры",
                 TotalTables = totalTables,
-                Message = $"Создаем программные объекты ({selectedAutoObjects.Count})..."
+                CompletedTables = totalTables,
+                Message = $"AST-валидация и развёртывание объектов ({autoDeployObjects.Count} шт.)..."
             });
 
-            var ordered = selectedAutoObjects
-                .OrderBy(o => o.ObjectType == "FUNCTION" ? 0 : (o.ObjectType == "VIEW" ? 1 : 2))
+            var orderedObjects = autoDeployObjects
+                .OrderBy(o => o.ObjectType.StartsWith("FUNCTION", StringComparison.OrdinalIgnoreCase) ? 0
+                            : o.ObjectType.Equals("VIEW", StringComparison.OrdinalIgnoreCase) ? 1
+                            : 2)
                 .ToList();
 
-            foreach (var obj in ordered)
+            foreach (var obj in orderedObjects)
             {
+                ct.ThrowIfCancellationRequested();
+
+                var (isAstValid, astError) = ValidateGeneratedCode(targetEngine, obj.PostgresSql);
+                if (!isAstValid)
+                {
+                    AddLog($"[AST-ПРЕДУПРЕЖДЕНИЕ] {obj.OriginalName}: не прошёл предварительную проверку ({astError}).");
+                    manualReviewList.Add(obj with
+                    {
+                        IsSupportedForAutoDeploy = false,
+                        WarningMessage = astError
+                    });
+                    continue;
+                }
+
                 try
                 {
                     await ExecuteTargetScriptAsync(targetEngine, targetConnectionString, obj.PostgresSql, ct);
                     deployedCount++;
-                    logs.Add($"[{obj.ObjectType}] {obj.OriginalName}: успешно создан в {targetEngine}.");
+                    AddLog($"[OK] [{obj.ObjectType}] {obj.OriginalName} развёрнут в {targetEngine}.");
                 }
                 catch (Exception ex)
                 {
-                    logs.Add($"[{obj.ObjectType}] {obj.OriginalName}: ошибка выполнения -> {ex.Message}");
-                    manualObjects.Add(obj with
+                    AddLog($"[ОШИБКА] [{obj.ObjectType}] {obj.OriginalName}: {ex.Message}");
+                    manualReviewList.Add(obj with
                     {
                         IsSupportedForAutoDeploy = false,
                         WarningMessage = $"Ошибка выполнения в {targetEngine}: {ex.Message}"
@@ -159,19 +220,50 @@ public class MigrationEngine
             }
         }
 
+        AddLog($"Миграция завершена. Таблиц: {totalTables}, объектов развёрнуто: {deployedCount}, на ручную проверку: {manualReviewList.Count}.");
+
         progress?.Report(new MigrationProgress
         {
-            CurrentPhase = "Готово",
-            CompletedTables = totalTables,
+            CurrentPhase = "Завершено",
             TotalTables = totalTables,
-            Message = "Миграция завершена!"
+            CompletedTables = totalTables,
+            Message = $"Миграция в {targetEngine} успешно завершена!"
         });
 
-        return new MigrationResult(totalTables, deployedCount, manualObjects, logs);
+        return new MigrationResult(totalTables, deployedCount, manualReviewList, logs);
     }
 
-    private static async Task ExecuteTargetScriptAsync(DatabaseEngineType targetEngine, string connStr, string sql, CancellationToken ct)
+    private static (bool IsValid, string? ErrorMessage) ValidateGeneratedCode(DatabaseEngineType targetEngine, string sql)
     {
+        if (targetEngine == DatabaseEngineType.PostgreSql)
+        {
+            var (isValid, err) = PgNativeSyntaxValidator.ValidateSql(sql);
+            if (!isValid)
+                return (false, $"Проверка нативным парсером PostgreSQL (libpg_query): {err}");
+        }
+        else if (targetEngine == DatabaseEngineType.MsSql)
+        {
+            var parser = new TSql160Parser(initialQuotedIdentifiers: true);
+            using var reader = new StringReader(sql);
+            parser.Parse(reader, out var errors);
+            if (errors != null && errors.Count != 0)
+            {
+                var errText = string.Join("; ", errors.Select(e => $"Line {e.Line}: {e.Message}"));
+                return (false, $"Проверка парсером MS SQL (ScriptDom): {errText}");
+            }
+        }
+
+        return (true, null);
+    }
+
+    private static async Task ExecuteTargetScriptAsync(
+        DatabaseEngineType targetEngine,
+        string connStr,
+        string sql,
+        CancellationToken ct)
+    {
+        if (string.IsNullOrWhiteSpace(sql)) return;
+
         if (targetEngine == DatabaseEngineType.PostgreSql)
         {
             await using var conn = new NpgsqlConnection(connStr);
@@ -184,8 +276,11 @@ public class MigrationEngine
             await using var conn = new SqlConnection(connStr);
             await conn.OpenAsync(ct);
 
-            // Разбиваем скрипт по разделителю пакетов GO, если он встречается
-            var batches = System.Text.RegularExpressions.Regex.Split(sql, @"(?m)^\s*GO\s*$", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+            var batches = System.Text.RegularExpressions.Regex.Split(
+                sql,
+                @"^\s*GO\s*$",
+                System.Text.RegularExpressions.RegexOptions.Multiline | System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+
             foreach (var batch in batches)
             {
                 if (string.IsNullOrWhiteSpace(batch)) continue;
@@ -195,9 +290,9 @@ public class MigrationEngine
         }
         else if (targetEngine == DatabaseEngineType.MySql)
         {
-            await using var conn = new MySqlConnector.MySqlConnection(connStr);
+            await using var conn = new MySqlConnection(connStr);
             await conn.OpenAsync(ct);
-            await using var cmd = new MySqlConnector.MySqlCommand(sql, conn) { CommandTimeout = 0 };
+            await using var cmd = new MySqlCommand(sql, conn) { CommandTimeout = 0 };
             await cmd.ExecuteNonQueryAsync(ct);
         }
     }

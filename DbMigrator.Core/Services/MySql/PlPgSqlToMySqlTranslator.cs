@@ -105,6 +105,27 @@ public class PlPgSqlToMySqlTranslator : IProgrammabilityTranslator
             RegexOptions.IgnoreCase | RegexOptions.Singleline);
 
         var myView = FormatObjName(obj.SchemaName, obj.Name, options);
+
+        var asIdx = raw.IndexOf(" AS", StringComparison.OrdinalIgnoreCase);
+        if (!hasUnsupported && asIdx > 0)
+        {
+            var rawSelect = raw[(asIdx + 3)..].Trim().TrimEnd(';');
+            if (SqlAstQueryRewriter.TryRewriteSelectQuery(
+                    rawSelect,
+                    DatabaseEngineType.PostgreSql,
+                    DatabaseEngineType.MySql,
+                    options,
+                    out var astSelect))
+            {
+                return new ConvertedProgrammableObject(
+                    $"{obj.SchemaName}.{obj.Name}",
+                    "VIEW",
+                    $"CREATE OR REPLACE VIEW {myView} AS\n{astSelect};",
+                    true);
+            }
+        }
+
+        // Резервный регулярный перевод
         var sql = Regex.Replace(raw,
             @"CREATE\s+(?:OR\s+REPLACE\s+)?VIEW\s+(?:""?\w+""?\.)?""?\w+""?\s+AS",
             $"CREATE OR REPLACE VIEW {myView} AS",
@@ -129,15 +150,19 @@ public class PlPgSqlToMySqlTranslator : IProgrammabilityTranslator
             return new ConvertedProgrammableObject($"{obj.SchemaName}.{obj.Name}", "FUNCTION", $"/*\n{raw}\n*/", false, "Не удалось разобрать функцию PL/pgSQL.");
 
         var myFunc = FormatObjName(obj.SchemaName, obj.Name, options);
-        var myParams = ParsePgParams(headerMatch.Groups[3].Value, options, includeDirection: false);
+        var rawParamsStr = headerMatch.Groups[3].Value;
+        var myParams = ParsePgParams(rawParamsStr, options, includeDirection: false);
+        var rawParamNames = ExtractPgParamNames(rawParamsStr);
         var retClause = headerMatch.Groups[4].Value.Trim();
         var bodyRaw = Regex.Replace(bodyMatch.Groups[2].Value, @"(?m)^\s*#variable_conflict\s+\w+\s*$", "", RegexOptions.IgnoreCase);
 
-        // В MySQL функции не могут возвращать TABLE -> преобразуем в PROCEDURE!
         if (retClause.StartsWith("TABLE", StringComparison.OrdinalIgnoreCase))
         {
-            var procParams = ParsePgParams(headerMatch.Groups[3].Value, options, includeDirection: true);
-            var (decls, handlers, bodySql) = TranslatePlPgSqlBlock(bodyRaw, options);
+            var procParams = ParsePgParams(rawParamsStr, options, includeDirection: true);
+            if (!PlPgSqlNativeAstTranslator.TryTranslateRoutine(raw, DatabaseEngineType.MySql, options, rawParamNames, out var decls, out var handlers, out var bodySql))
+            {
+                (decls, handlers, bodySql) = TranslatePlPgSqlBlock(bodyRaw, options);
+            }
 
             var sb = new StringBuilder();
             sb.AppendLine($"DROP PROCEDURE IF EXISTS {myFunc};");
@@ -151,9 +176,11 @@ public class PlPgSqlToMySqlTranslator : IProgrammabilityTranslator
             return new ConvertedProgrammableObject($"{obj.SchemaName}.{obj.Name}", "PROCEDURE (из FUNC)", sb.ToString(), true);
         }
 
-        // Скалярная функция
         var retType = MapPgTypeToMySql(retClause);
-        var (sDecls, sHandlers, sBody) = TranslatePlPgSqlBlock(bodyRaw, options);
+        if (!PlPgSqlNativeAstTranslator.TryTranslateRoutine(raw, DatabaseEngineType.MySql, options, rawParamNames, out var sDecls, out var sHandlers, out var sBody))
+        {
+            (sDecls, sHandlers, sBody) = TranslatePlPgSqlBlock(bodyRaw, options);
+        }
 
         var scalarSb = new StringBuilder();
         scalarSb.AppendLine($"DROP FUNCTION IF EXISTS {myFunc};");
@@ -168,6 +195,7 @@ public class PlPgSqlToMySqlTranslator : IProgrammabilityTranslator
 
         return new ConvertedProgrammableObject($"{obj.SchemaName}.{obj.Name}", "FUNCTION", scalarSb.ToString(), true);
     }
+
     private ConvertedProgrammableObject ConvertProcedure(ProgrammableObject obj, MigrationOptions options)
     {
         var raw = obj.Definition;
@@ -180,8 +208,14 @@ public class PlPgSqlToMySqlTranslator : IProgrammabilityTranslator
             return new ConvertedProgrammableObject($"{obj.SchemaName}.{obj.Name}", "PROCEDURE", $"/*\n{raw}\n*/", false, "Не удалось разобрать процедуру PL/pgSQL.");
 
         var myProc = FormatObjName(obj.SchemaName, obj.Name, options);
-        var myParams = ParsePgParams(headerMatch.Groups[3].Value, options, includeDirection: true);
-        var (decls, handlers, bodySql) = TranslatePlPgSqlBlock(bodyMatch.Groups[2].Value, options);
+        var rawParamsStr = headerMatch.Groups[3].Value;
+        var myParams = ParsePgParams(rawParamsStr, options, includeDirection: true);
+        var rawParamNames = ExtractPgParamNames(rawParamsStr);
+
+        if (!PlPgSqlNativeAstTranslator.TryTranslateRoutine(raw, DatabaseEngineType.MySql, options, rawParamNames, out var decls, out var handlers, out var bodySql))
+        {
+            (decls, handlers, bodySql) = TranslatePlPgSqlBlock(bodyMatch.Groups[2].Value, options);
+        }
 
         var sb = new StringBuilder();
         sb.AppendLine($"DROP PROCEDURE IF EXISTS {myProc};");
@@ -219,16 +253,18 @@ public class PlPgSqlToMySqlTranslator : IProgrammabilityTranslator
         if (fnObj == null)
             return new ConvertedProgrammableObject($"{obj.SchemaName}.{obj.Name}", "TRIGGER", $"/*\n{obj.Definition}\n*/", false, $"Не найдена функция триггера {funcName}.");
 
-        var bodyMatch = Regex.Match(fnObj.Definition, @"AS\s+\$([^$]*)\$([\s\S]*?)\$\1\$", RegexOptions.IgnoreCase);
-        var rawBody = bodyMatch.Success ? bodyMatch.Groups[2].Value : "";
-        rawBody = Regex.Replace(rawBody, @"\bRETURN\s+(?:COALESCE\s*\(\s*NEW\s*,\s*OLD\s*\)|NEW|OLD)\s*;", "", RegexOptions.IgnoreCase);
-
-        var (decls, handlers, bodySql) = TranslatePlPgSqlBlock(rawBody, options);
+        if (!PlPgSqlNativeAstTranslator.TryTranslateRoutine(fnObj.Definition, DatabaseEngineType.MySql, options, Array.Empty<string>(), out var decls, out var handlers, out var bodySql))
+        {
+            var bodyMatch = Regex.Match(fnObj.Definition, @"AS\s+\$([^$]*)\$([\s\S]*?)\$\1\$", RegexOptions.IgnoreCase);
+            var rawBody = bodyMatch.Success ? bodyMatch.Groups[2].Value : "";
+            rawBody = Regex.Replace(rawBody, @"\bRETURN\s+(?:COALESCE\s*\(\s*NEW\s*,\s*OLD\s*\)|NEW|OLD)\s*;", "", RegexOptions.IgnoreCase);
+            (decls, handlers, bodySql) = TranslatePlPgSqlBlock(rawBody, options);
+        }
 
         var sb = new StringBuilder();
         foreach (var ev in events)
         {
-            var myTrg = events.Count > 1
+            var myTrg = events.Count != 1
                 ? _mapper.FormatIdentifier($"{m.Groups[1].Value}_{ev.ToLowerInvariant()}", options)
                 : FormatObjName(obj.SchemaName, m.Groups[1].Value, options);
 
@@ -245,6 +281,20 @@ public class PlPgSqlToMySqlTranslator : IProgrammabilityTranslator
         }
 
         return new ConvertedProgrammableObject($"{obj.SchemaName}.{obj.Name}", "TRIGGER", sb.ToString().Trim(), true);
+    }
+
+    private static List<string> ExtractPgParamNames(string rawParams)
+    {
+        var names = new List<string>();
+        if (string.IsNullOrWhiteSpace(rawParams)) return names;
+
+        foreach (var part in SplitTopLevelCommas(rawParams))
+        {
+            var m = Regex.Match(part.Trim(), @"^(?:(?:INOUT|OUT|IN|VARIADIC)\s+)?([a-zA-Z_]\w*)\s+", RegexOptions.IgnoreCase);
+            if (m.Success)
+                names.Add(m.Groups[1].Value);
+        }
+        return names;
     }
 
     private (List<string> Decls, List<string> Handlers, string Body) TranslatePlPgSqlBlock(string rawBody, MigrationOptions options)
@@ -301,6 +351,18 @@ public class PlPgSqlToMySqlTranslator : IProgrammabilityTranslator
             m => $"CREATE TEMPORARY TABLE {_mapper.FormatIdentifier(m.Groups[1].Value, options)} ({TranslateTempCols(m.Groups[2].Value, options)});",
             RegexOptions.IgnoreCase);
 
+        // Разворачиваем RETURN QUERY SELECT ... с приоритетом AST-реврайтера
+        text = Regex.Replace(text,
+            @"RETURN\s+QUERY\s+(?:SELECT\s+[\s\S]+?\s+FROM\s*\(\s*([\s\S]+?)\s*\)\s+AS\s+_res|([\s\S]+?))\s*;",
+            m =>
+            {
+                var rawQuery = m.Groups[1].Success ? m.Groups[1].Value.Trim() : m.Groups[2].Value.Trim();
+                if (SqlAstQueryRewriter.TryRewriteSelectQuery(rawQuery, DatabaseEngineType.PostgreSql, DatabaseEngineType.MySql, options, out var astQuery))
+                    return astQuery + ";";
+                return TranslatePgExpressions(rawQuery, options, varsMap) + ";";
+            },
+            RegexOptions.IgnoreCase);
+
         text = TranslatePgExpressions(text, options, varsMap);
 
         text = Regex.Replace(text, @"(?m)^(\s*)(v_[a-zA-Z0-9_]+|NEW\.`[^`]+`)\s*:=\s*([^;]+);", "$1SET $2 = $3;");
@@ -308,14 +370,9 @@ public class PlPgSqlToMySqlTranslator : IProgrammabilityTranslator
         text = Regex.Replace(text, @"\bEND\s+LOOP\s*;", "END WHILE;", RegexOptions.IgnoreCase);
         text = Regex.Replace(text, @"\bELS(?:E\s*)?IF\s+([\s\S]+?)\s+THEN\b", "ELSEIF $1 THEN", RegexOptions.IgnoreCase);
 
-        text = Regex.Replace(text,
-            @"RETURN\s+QUERY\s+SELECT\s+[\s\S]+?\s+FROM\s*\(\s*([\s\S]+?)\s*\)\s+AS\s+_res\s*;",
-            "$1;",
-            RegexOptions.IgnoreCase);
-        text = Regex.Replace(text, @"\bRETURN\s+QUERY\s+", "", RegexOptions.IgnoreCase);
-
         return (decls, handlers, text.Trim());
     }
+
 
     private string TranslatePgExpressions(string sql, MigrationOptions options, Dictionary<string, string>? varsMap = null)
     {
