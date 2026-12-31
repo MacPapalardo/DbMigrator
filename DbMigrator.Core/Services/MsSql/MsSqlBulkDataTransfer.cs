@@ -11,6 +11,7 @@ public class MsSqlBulkDataTransfer : IDataBulkTransfer
     private readonly MsSqlTypeMapper _mapper = new();
 
     public async Task<long> TransferTableAsync(
+        DatabaseEngineType sourceEngine,
         string sourceConnectionString,
         string targetConnectionString,
         TableMetadata table,
@@ -25,46 +26,69 @@ public class MsSqlBulkDataTransfer : IDataBulkTransfer
 
         if (orderedCols.Count == 0) return 0;
 
-        var pgCols = string.Join(", ", orderedCols.Select(c => $"\"{c.Name.Replace("\"", "\"\"")}\""));
-        var selectSql = $"SELECT {pgCols} FROM \"{table.SchemaName}\".\"{table.TableName}\"";
-
         var msSchema = _mapper.FormatSchema(table.SchemaName, options);
         var msTable = _mapper.FormatIdentifier(table.TableName, options);
         var fullTargetTable = $"{msSchema}.{msTable}";
 
-        await using var pgConn = new NpgsqlConnection(sourceConnectionString);
-        await pgConn.OpenAsync(ct);
+        System.Data.Common.DbConnection sourceConn;
+        System.Data.Common.DbDataReader sourceReader;
 
-        await using var pgCmd = new NpgsqlCommand(selectSql, pgConn) { CommandTimeout = 0 };
-        await using var pgReader = await pgCmd.ExecuteReaderAsync(CommandBehavior.SequentialAccess, ct);
-
-        using var normalizedReader = new PostgresToMsSqlDataReader(pgReader, orderedCols);
-
-        await using var msConn = new SqlConnection(targetConnectionString);
-        await msConn.OpenAsync(ct);
-
-        var copyOptions = SqlBulkCopyOptions.KeepIdentity | SqlBulkCopyOptions.TableLock;
-        using var bulkCopy = new SqlBulkCopy(msConn, copyOptions, null)
+        if (sourceEngine == DatabaseEngineType.MySql)
         {
-            DestinationTableName = fullTargetTable,
-            BatchSize = 10000,
-            BulkCopyTimeout = 0,
-            EnableStreaming = true,
-            NotifyAfter = 5000
-        };
+            var myCols = string.Join(", ", orderedCols.Select(c => $"`{c.Name.Replace("`", "``")}`"));
+            var selectSql = $"SELECT {myCols} FROM `{table.TableName.Replace("`", "``")}`";
 
-        bulkCopy.SqlRowsCopied += (_, args) => onBatchProgress(args.RowsCopied);
+            var myConn = new MySqlConnector.MySqlConnection(sourceConnectionString);
+            await myConn.OpenAsync(ct);
 
-        foreach (var col in orderedCols)
+            var myCmd = new MySqlConnector.MySqlCommand(selectSql, myConn) { CommandTimeout = 0 };
+            sourceReader = await myCmd.ExecuteReaderAsync(CommandBehavior.SequentialAccess, ct);
+            sourceConn = myConn;
+        }
+        else
         {
-            var targetColName = _mapper.FormatIdentifier(col.Name, options).Trim('[', ']');
-            bulkCopy.ColumnMappings.Add(col.Name, targetColName);
+            var pgCols = string.Join(", ", orderedCols.Select(c => $"\"{c.Name.Replace("\"", "\"\"")}\""));
+            var selectSql = $"SELECT {pgCols} FROM \"{table.SchemaName}\".\"{table.TableName}\"";
+
+            var pgConn = new NpgsqlConnection(sourceConnectionString);
+            await pgConn.OpenAsync(ct);
+
+            var pgCmd = new NpgsqlCommand(selectSql, pgConn) { CommandTimeout = 0 };
+            sourceReader = await pgCmd.ExecuteReaderAsync(CommandBehavior.SequentialAccess, ct);
+            sourceConn = pgConn;
         }
 
-        await bulkCopy.WriteToServerAsync(normalizedReader, ct);
-        onBatchProgress(normalizedReader.RowsRead);
+        await using (sourceConn)
+        await using (sourceReader)
+        {
+            using var normalizedReader = new SourceToMsSqlDataReader(sourceReader, orderedCols);
 
-        return normalizedReader.RowsRead;
+            await using var msConn = new SqlConnection(targetConnectionString);
+            await msConn.OpenAsync(ct);
+
+            var copyOptions = SqlBulkCopyOptions.KeepIdentity | SqlBulkCopyOptions.TableLock;
+            using var bulkCopy = new SqlBulkCopy(msConn, copyOptions, null)
+            {
+                DestinationTableName = fullTargetTable,
+                BatchSize = 10000,
+                BulkCopyTimeout = 0,
+                EnableStreaming = true,
+                NotifyAfter = 5000
+            };
+
+            bulkCopy.SqlRowsCopied += (_, args) => onBatchProgress(args.RowsCopied);
+
+            for (int i = 0; i != orderedCols.Count; i++)
+            {
+                var targetColName = _mapper.FormatIdentifier(orderedCols[i].Name, options).Trim('[', ']');
+                bulkCopy.ColumnMappings.Add(orderedCols[i].Name, targetColName);
+            }
+
+            await bulkCopy.WriteToServerAsync(normalizedReader, ct);
+            onBatchProgress(normalizedReader.RowsRead);
+
+            return normalizedReader.RowsRead;
+        }
     }
 
     public async Task SyncIdentityAsync(
@@ -94,13 +118,13 @@ public class MsSqlBulkDataTransfer : IDataBulkTransfer
         }
     }
 
-    private sealed class PostgresToMsSqlDataReader : IDataReader
+    private sealed class SourceToMsSqlDataReader : IDataReader
     {
-        private readonly NpgsqlDataReader _inner;
+        private readonly System.Data.Common.DbDataReader _inner;
         private readonly List<ColumnMetadata> _columns;
         public long RowsRead { get; private set; }
 
-        public PostgresToMsSqlDataReader(NpgsqlDataReader inner, List<ColumnMetadata> columns)
+        public SourceToMsSqlDataReader(System.Data.Common.DbDataReader inner, List<ColumnMetadata> columns)
         {
             _inner = inner;
             _columns = columns;
@@ -160,7 +184,7 @@ public class MsSqlBulkDataTransfer : IDataBulkTransfer
         public int GetValues(object[] values)
         {
             int count = Math.Min(values.Length, FieldCount);
-            for (int i = 0; i < count; i++) values[i] = GetValue(i);
+            for (int i = 0; i != count; i++) values[i] = GetValue(i);
             return count;
         }
     }

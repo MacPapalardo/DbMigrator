@@ -123,7 +123,32 @@ public partial class Step1ConnectionsViewModel : ViewModelBase
             DatabaseEngineType.MySql => 3306,
             _ => 1433
         };
+
+        // Если в логине или базе висели дефолтные значения от другой СУБД — обновляем под выбранную
+        if (SrcUsername is "sa" or "postgres" or "root" or "system" or "")
+        {
+            SrcUsername = value switch
+            {
+                DatabaseEngineType.MsSql => "sa",
+                DatabaseEngineType.PostgreSql => "postgres",
+                DatabaseEngineType.MySql => "root",
+                DatabaseEngineType.Oracle => "system",
+                _ => SrcUsername
+            };
+        }
+
+        if (SrcDatabase is "postgres" or "master" or "mysql")
+            SrcDatabase = value == DatabaseEngineType.PostgreSql ? "postgres" : "";
+
         if (value != DatabaseEngineType.MsSql) SrcWindowsAuth = false;
+
+        SrcRawConnectionString = string.Empty;
+        if (SrcUseRawString)
+        {
+            SyncToSession(includeRaw: false);
+            SrcRawConnectionString = _main.Session.SourceConnection.BuildConnectionString();
+        }
+
         _main.DirectionHeader = $"{SelectedSourceEngine}  ➔  {SelectedTargetEngine}";
     }
 
@@ -137,7 +162,31 @@ public partial class Step1ConnectionsViewModel : ViewModelBase
             DatabaseEngineType.MySql => 3306,
             _ => 5432
         };
+
+        if (DstUsername is "sa" or "postgres" or "root" or "system" or "")
+        {
+            DstUsername = value switch
+            {
+                DatabaseEngineType.MsSql => "sa",
+                DatabaseEngineType.PostgreSql => "postgres",
+                DatabaseEngineType.MySql => "root",
+                DatabaseEngineType.Oracle => "system",
+                _ => DstUsername
+            };
+        }
+
+        if (DstDatabase is "postgres" or "master" or "mysql")
+            DstDatabase = value == DatabaseEngineType.PostgreSql ? "postgres" : "";
+
         if (value != DatabaseEngineType.MsSql) DstWindowsAuth = false;
+
+        DstRawConnectionString = string.Empty;
+        if (DstUseRawString)
+        {
+            SyncToSession(includeRaw: false);
+            DstRawConnectionString = _main.Session.TargetConnection.BuildConnectionString();
+        }
+
         _main.DirectionHeader = $"{SelectedSourceEngine}  ➔  {SelectedTargetEngine}";
     }
 
@@ -267,6 +316,17 @@ public partial class Step1ConnectionsViewModel : ViewModelBase
         (SrcWindowsAuth, DstWindowsAuth) = (DstWindowsAuth, SrcWindowsAuth);
         (SrcUseRawString, DstUseRawString) = (DstUseRawString, SrcUseRawString);
         (SrcRawConnectionString, DstRawConnectionString) = (DstRawConnectionString, SrcRawConnectionString);
+
+        if (SrcUseRawString)
+        {
+            SyncToSession(includeRaw: false);
+            SrcRawConnectionString = _main.Session.SourceConnection.BuildConnectionString();
+        }
+        if (DstUseRawString)
+        {
+            SyncToSession(includeRaw: false);
+            DstRawConnectionString = _main.Session.TargetConnection.BuildConnectionString();
+        }
 
         _main.StatusMessage = "Параметры источника и приёмника поменялись местами.";
     }

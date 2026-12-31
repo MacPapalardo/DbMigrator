@@ -38,3 +38,34 @@
 - **Следующие задачи:**
   1. Редизайн UI `DbMigrator.Desktop` в современном стиле (светлая/тёмная тема, карточки, акцентные цвета, чистая типографика).
   2. Настройка публикации автономных single-file сборок (`dotnet publish`) под **Windows x64** и **Linux x64**.
+  
+--------------------------------------------------------------------
+Мы разрабатываем кроссплатформенное приложение **DbMigrator** на **C# (.NET 8)** для миграции тяжелых баз данных между **MS SQL Server**, **PostgreSQL** и **MySQL** (с заделом под **Oracle**).
+
+### 1. Структура решения (`DbMigrator.sln`):
+1. **`DbMigrator.Core` (Class Library, `net8.0`)**:
+   - **NuGet-пакеты:** `Microsoft.Data.SqlClient` (5.2.2), `Npgsql` (8.x/9.x), `MySqlConnector` (2.6.1), `Microsoft.SqlServer.TransactSql.ScriptDom`.
+   - **`Abstractions/IDatabaseProviders.cs`**: единые интерфейсы провайдеров (`ISchemaReader`, `IDdlGenerator`, `IDataBulkTransfer`, `IProgrammabilityTranslator`).
+   - **`Models/`**:
+     - `DatabaseSchema.cs` — метаданные (`TableMetadata`, `ColumnMetadata` с `IsIdentity` и `IsComputed`, `IndexMetadata`, `ForeignKeyMetadata`, `ProgrammableObject` с `ResultColumns`).
+     - `ConnectionSettings.cs` — параметры подключения и генерация строк для `MsSql`, `PostgreSql`, `MySql`, `Oracle` + ручная строка (`UseRawConnectionString`).
+     - `MigrationOptions.cs` — `SchemaOnly` («Только структура»), `ConvertIdentifiersToSnakeCase` (`snake_case` / `PascalCase`), `DropTablesIfExists`, `MaxParallelTables`, `TargetSchemaOverride`.
+     - `MigrationProgress.cs` — прогресс по фазам и таблицам.
+   - **`Services/`**:
+     - `MigrationProviderFactory.cs` — фабрика пайплайнов для поддерживаемых пар (`MsSql ⇄ PostgreSql`, `MsSql ⇄ MySql`).
+     - `MigrationEngine.cs` — 4-фазный оркестратор: 1) Pre-Data DDL, 2) параллельная потоковая заливка данных (`SemaphoreSlim`), 3) Post-Data DDL + синхронизация автоинкрементов, 4) безопасная авто-накатка программных объектов (`FUNCTION` ➔ `VIEW` ➔ остальные) и сохранение неперенесенных объектов в `manual_review_objects.sql`.
+     - **`Services/MsSql/`**: `MsSqlSchemaReader.cs`, `MsSqlTypeMapper.cs`, `MsSqlDdlGenerator.cs`, `MsSqlBulkDataTransfer.cs` (`SqlBulkCopy` + адаптер `SourceToMsSqlDataReader` для `Npgsql` и `MySqlConnector`), `PlPgSqlToTSqlTranslator.cs`, `MySqlToTSqlTranslator.cs`.
+     - **`Services/Postgres/`**: `PostgresSchemaReader.cs`, `PostgresTypeMapper.cs`, `PostgresDdlGenerator.cs`, `PostgresBulkDataTransfer.cs` (`NpgsqlBinaryImporter`), `ProgrammabilityConverter.cs` (или `TSqlToPostgresTranslator.cs` — AST-транслятор T-SQL ➔ PL/pgSQL на базе `ScriptDom`).
+     - **`Services/MySql/`**: `MySqlSchemaReader.cs`, `MySqlTypeMapper.cs`, `MySqlDdlGenerator.cs` (коллизии имён таблиц, лимиты ключей `utf8mb4`), `MySqlBulkDataTransfer.cs` (`MySqlBulkCopy` + авто-фолбэк на пакетный Multi-Row `INSERT`), `TSqlToMySqlTranslator.cs` (AST-транслятор T-SQL ➔ MySQL на базе `ScriptDom`).
+
+2. **`DbMigrator.Desktop` (Avalonia UI `11.2.3`, `net8.0`, Windows/Linux)**:
+   - Кастомная рамка окна, тёмная тема (`Styles/AppTheme.axaml`, фон `#131314`, карточки `#1E1F20`, акцент `#A8C7FA`), плавные переходы полей ввода без мерцания.
+   - 5-шаговый Мастер (`Views/Steps/` + `ViewModels/Steps/` + `MigrationSession.cs` с `connection_profiles.json` и кнопкой обмена `⇄`).
+
+3. **`DbMigrator.Cli` (Console App, `net8.0` + `Spectre.Console`)**:
+   - Автономный раннер (`CliMigrationConfig.cs` + `Program.cs`, спиннер `Spinner.Known.Ascii`, UTF-8): `--init` и `--config migration.json`.
+
+### 2. Текущий статус и следующая задача:
+- Реализованы и протестированы 4 направления: **`MS SQL ⇄ PostgreSQL`** и **`MS SQL ⇄ MySQL`**.
+- **Следующая задача:** реализовать связку **`PostgreSQL ➔ MySQL`** (адаптировать `MySqlTypeMapper` и `MySqlDdlGenerator` под типы и выражения Postgres, добавить чтение из Postgres в `MySqlBulkDataTransfer`, написать `PlPgSqlToMySqlTranslator` и зарегистрировать пару в `MigrationProviderFactory`).
+

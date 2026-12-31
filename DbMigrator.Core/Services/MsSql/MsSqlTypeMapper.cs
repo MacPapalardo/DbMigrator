@@ -7,7 +7,10 @@ public class MsSqlTypeMapper
 {
     public string MapColumnType(ColumnMetadata col)
     {
-        var udt = col.SqlDataType.ToLowerInvariant();
+        var udt = col.SqlDataType.ToLowerInvariant()
+        .Replace("unsigned", "")
+        .Replace("zerofill", "")
+        .Trim();
 
         // Массивы PostgreSQL (начинаются с символа '_') переводим в JSON-строку NVARCHAR(MAX)
         if (udt.StartsWith('_'))

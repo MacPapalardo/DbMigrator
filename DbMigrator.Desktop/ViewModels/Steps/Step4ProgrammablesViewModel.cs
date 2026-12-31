@@ -5,6 +5,7 @@ using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
 using DbMigrator.Core.Models;
 using DbMigrator.Core.Services;
+using DbMigrator.Core.Services.Postgres;
 
 namespace DbMigrator.Desktop.ViewModels.Steps;
 

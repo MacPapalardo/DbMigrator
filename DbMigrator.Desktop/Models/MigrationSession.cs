@@ -3,7 +3,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Text.Json;
 using DbMigrator.Core.Models;
-using DbMigrator.Core.Services;
+using DbMigrator.Core.Services.Postgres;
 
 namespace DbMigrator.Desktop.Models;
 

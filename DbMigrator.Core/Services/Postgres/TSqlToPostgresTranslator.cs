@@ -1,10 +1,9 @@
 ﻿using System.Text;
 using DbMigrator.Core.Abstractions;
 using DbMigrator.Core.Models;
-using DbMigrator.Core.Services.Postgres;
 using Microsoft.SqlServer.TransactSql.ScriptDom;
 
-namespace DbMigrator.Core.Services;
+namespace DbMigrator.Core.Services.Postgres;
 
 public record ConvertedProgrammableObject(
     string OriginalName,
@@ -13,7 +12,7 @@ public record ConvertedProgrammableObject(
     bool IsSupportedForAutoDeploy,
     string? WarningMessage = null);
 
-public class ProgrammabilityConverter : IProgrammabilityTranslator
+public class TSqlToPostgresTranslator : IProgrammabilityTranslator
 {
     private readonly PostgresTypeMapper _typeMapper = new();
 
@@ -792,7 +791,7 @@ public class ProgrammabilityConverter : IProgrammabilityTranslator
                 var col = _mapper.FormatIdentifier(secondId.Value, _options);
 
                 if (_isTrigger && (prefix.Equals("inserted", StringComparison.OrdinalIgnoreCase) ||
-                    (!string.IsNullOrEmpty(_insertedAlias) && prefix.Equals(_insertedAlias, StringComparison.OrdinalIgnoreCase))))
+                    !string.IsNullOrEmpty(_insertedAlias) && prefix.Equals(_insertedAlias, StringComparison.OrdinalIgnoreCase)))
                 {
                     Edits.Add(new TextEdit(node.StartOffset, node.FragmentLength, $"NEW.{col}"));
                     return;

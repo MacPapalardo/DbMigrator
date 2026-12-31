@@ -7,7 +7,7 @@ namespace DbMigrator.Core.Services.Postgres;
 public class PostgresDdlGenerator : IDdlGenerator
 {
     private readonly PostgresTypeMapper _mapper = new();
-    private readonly ProgrammabilityConverter _exprConverter = new();
+    private readonly TSqlToPostgresTranslator _exprConverter = new();
 
     /// <summary>
     /// Фаза 1: Создание таблиц и первичных ключей (выполняется ДО загрузки данных)

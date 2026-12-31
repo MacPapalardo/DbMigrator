@@ -40,6 +40,13 @@ public class MsSqlDdlGenerator : IDdlGenerator
                 sb.AppendLine($"DROP TABLE IF EXISTS {fullTableName};");
             }
 
+            // Собираем все колонки, участвующие в PK, индексах или FK (в MS SQL их нельзя делать NVARCHAR(MAX))
+            var indexedCols = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var idx in table.Indexes)
+                foreach (var c in idx.Columns) indexedCols.Add(c);
+            foreach (var fk in table.ForeignKeys)
+                indexedCols.Add(fk.ColumnName);
+
             sb.AppendLine($"CREATE TABLE {fullTableName} (");
             var lines = new List<string>();
 
@@ -55,21 +62,31 @@ public class MsSqlDdlGenerator : IDdlGenerator
                 }
 
                 var msType = _mapper.MapColumnType(col);
+                if (indexedCols.Contains(col.Name) && msType.Equals("NVARCHAR(MAX)", StringComparison.OrdinalIgnoreCase))
+                {
+                    msType = "NVARCHAR(450)";
+                }
+
                 var colDef = new StringBuilder($"    {colName} {msType}");
 
                 if (col.IsIdentity)
                 {
-                    colDef.Append($" IDENTITY({col.IdentitySeed},{col.IdentityIncrement})");
+                    if (msType is not ("INT" or "BIGINT" or "SMALLINT" or "TINYINT"))
+                        msType = "BIGINT";
+
+                    colDef = new StringBuilder($"    {colName} {msType} IDENTITY({col.IdentitySeed},{col.IdentityIncrement}) NOT NULL");
                 }
-
-                colDef.Append(col.IsNullable ? " NULL" : " NOT NULL");
-
-                if (!col.IsIdentity && !string.IsNullOrWhiteSpace(col.DefaultDefinition))
+                else
                 {
-                    var msDefault = ConvertDefaultExpression(col.DefaultDefinition, msType);
-                    if (msDefault != null)
+                    colDef.Append(col.IsNullable ? " NULL" : " NOT NULL");
+
+                    if (!string.IsNullOrWhiteSpace(col.DefaultDefinition))
                     {
-                        colDef.Append($" DEFAULT ({msDefault})");
+                        var msDefault = ConvertDefaultExpression(col.DefaultDefinition, msType);
+                        if (msDefault != null)
+                        {
+                            colDef.Append($" DEFAULT ({msDefault})");
+                        }
                     }
                 }
 
@@ -91,6 +108,7 @@ public class MsSqlDdlGenerator : IDdlGenerator
 
         return sb.ToString();
     }
+
 
     public string GeneratePostDataScript(IEnumerable<TableMetadata> tables, MigrationOptions options)
     {
@@ -156,16 +174,20 @@ public class MsSqlDdlGenerator : IDdlGenerator
         return sb.ToString();
     }
 
-    private string CleanPostgresExpression(string pgExpr, MigrationOptions options)
+    private string CleanPostgresExpression(string expr, MigrationOptions options)
     {
-        // 1. Убираем все приведения типов PostgreSQL (::numeric, ::character varying, ::text и т.д.)
+        // 1. Убираем приведения типов PostgreSQL (::numeric, ::character varying и т.д.)
         var clean = System.Text.RegularExpressions.Regex.Replace(
-            pgExpr,
+            expr,
             @"::[a-zA-Z0-9_]+(?:\s+varying)?(?:\s*\([^)]*\))?",
             "",
             System.Text.RegularExpressions.RegexOptions.IgnoreCase);
 
-        // 2. Переводим имена колонок в двойных кавычках "price" -> [Price]
+        // 2. Переводим имена колонок в обратных кавычках MySQL `price` -> [Price]
+        clean = System.Text.RegularExpressions.Regex.Replace(clean, @"`([^`]+)`", m =>
+            _mapper.FormatIdentifier(m.Groups[1].Value, options));
+
+        // 3. Переводим имена колонок в двойных кавычках PostgreSQL "price" -> [Price]
         clean = System.Text.RegularExpressions.Regex.Replace(clean, @"""([^""]+)""", m =>
             _mapper.FormatIdentifier(m.Groups[1].Value, options));
 
@@ -185,6 +207,9 @@ public class MsSqlDdlGenerator : IDdlGenerator
         {
             clean = clean[1..^1].Trim();
         }
+
+        if (clean.Equals("NULL", StringComparison.OrdinalIgnoreCase))
+            return null;
 
         if (clean.Equals("CURRENT_TIMESTAMP", StringComparison.OrdinalIgnoreCase) ||
             clean.Equals("now()", StringComparison.OrdinalIgnoreCase))

@@ -2,9 +2,9 @@
 using System.Text.RegularExpressions;
 using DbMigrator.Core.Abstractions;
 using DbMigrator.Core.Models;
-using DbMigrator.Core.Services.MsSql;
+using DbMigrator.Core.Services.Postgres;
 
-namespace DbMigrator.Core.Services;
+namespace DbMigrator.Core.Services.MsSql;
 
 public class PlPgSqlToTSqlTranslator : IProgrammabilityTranslator
 {

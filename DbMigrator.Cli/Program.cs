@@ -3,6 +3,7 @@ using System.Text.Json.Serialization;
 using DbMigrator.Cli;
 using DbMigrator.Core.Models;
 using DbMigrator.Core.Services;
+using DbMigrator.Core.Services.Postgres;
 using Spectre.Console;
 
 var jsonOptions = new JsonSerializerOptions

@@ -11,12 +11,13 @@ public class PostgresBulkDataTransfer : IDataBulkTransfer
     private readonly PostgresTypeMapper _mapper = new();
 
     public async Task<long> TransferTableAsync(
-        string sourceConnectionString,
-        string targetConnectionString,
-        TableMetadata table,
-        MigrationOptions options,
-        Action<long> onBatchProgress,
-        CancellationToken ct = default)
+    DatabaseEngineType sourceEngine,
+    string sourceConnectionString,
+    string targetConnectionString,
+    TableMetadata table,
+    MigrationOptions options,
+    Action<long> onBatchProgress,
+    CancellationToken ct = default)
     {
         var orderedCols = table.Columns
             .Where(c => !c.IsComputed)

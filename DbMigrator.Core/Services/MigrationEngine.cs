@@ -1,4 +1,5 @@
 ﻿using DbMigrator.Core.Models;
+using DbMigrator.Core.Services.Postgres;
 using Microsoft.Data.SqlClient;
 using Npgsql;
 
@@ -55,6 +56,7 @@ public class MigrationEngine
                 try
                 {
                     long rows = await pipeline.BulkTransfer.TransferTableAsync(
+                        sourceEngine,
                         sourceConnectionString,
                         targetConnectionString,
                         table,
@@ -190,6 +192,13 @@ public class MigrationEngine
                 await using var cmd = new SqlCommand(batch, conn) { CommandTimeout = 0 };
                 await cmd.ExecuteNonQueryAsync(ct);
             }
+        }
+        else if (targetEngine == DatabaseEngineType.MySql)
+        {
+            await using var conn = new MySqlConnector.MySqlConnection(connStr);
+            await conn.OpenAsync(ct);
+            await using var cmd = new MySqlConnector.MySqlCommand(sql, conn) { CommandTimeout = 0 };
+            await cmd.ExecuteNonQueryAsync(ct);
         }
     }
 }

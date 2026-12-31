@@ -1,5 +1,5 @@
 ﻿using DbMigrator.Core.Models;
-using DbMigrator.Core.Services;
+using DbMigrator.Core.Services.Postgres;
 
 namespace DbMigrator.Core.Abstractions;
 
@@ -18,6 +18,7 @@ public interface IDdlGenerator
 public interface IDataBulkTransfer
 {
     Task<long> TransferTableAsync(
+        DatabaseEngineType sourceEngine,
         string sourceConnectionString,
         string targetConnectionString,
         TableMetadata table,

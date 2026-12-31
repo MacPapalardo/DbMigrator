@@ -29,15 +29,22 @@ public class ConnectionSettings
     public string BuildConnectionString()
     {
         if (UseRawConnectionString && !string.IsNullOrWhiteSpace(RawConnectionString))
-            return RawConnectionString;
+            return RawConnectionString.Trim();
 
         return EngineType switch
         {
-            DatabaseEngineType.MsSql => BuildMsSql(),
-            DatabaseEngineType.PostgreSql => BuildPostgres(),
-            DatabaseEngineType.Oracle => $"Data Source=(DESCRIPTION=(ADDRESS=(PROTOCOL=TCP)(HOST={Host})(PORT={Port}))(CONNECT_DATA=(SERVICE_NAME={ServiceName})));User Id={Username};Password={Password};",
-            DatabaseEngineType.MySql => $"Server={Host};Port={Port};Database={Database};Uid={Username};Pwd={Password};",
-            _ => string.Empty
+            DatabaseEngineType.PostgreSql =>
+                $"Host={Host};Port={(Port > 0 ? Port : 5432)};Database={Database};Username={Username};Password={Password};Timeout=15;Command Timeout=0;Keepalive=30;",
+
+            DatabaseEngineType.MySql =>
+                $"Server={Host};Port={(Port > 0 ? Port : 3306)};Database={Database};User ID={Username};Password={Password};AllowUserVariables=True;AllowLoadLocalInfile=True;ConnectionTimeout=15;",
+
+            DatabaseEngineType.Oracle =>
+                $"Data Source=(DESCRIPTION=(ADDRESS=(PROTOCOL=TCP)(HOST={Host})(PORT={(Port > 0 ? Port : 1521)}))(CONNECT_DATA=(SERVICE_NAME={ServiceName})));User Id={Username};Password={Password};",
+
+            _ => UseWindowsAuth
+                ? $"Data Source={Host};Initial Catalog={Database};Integrated Security=True;Connect Timeout=15;Trust Server Certificate={TrustServerCertificate};"
+                : $"Data Source={Host};Initial Catalog={Database};User ID={Username};Password={Password};Connect Timeout=15;Trust Server Certificate={TrustServerCertificate};"
         };
     }
 
