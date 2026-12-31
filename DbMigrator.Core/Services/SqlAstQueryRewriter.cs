@@ -72,6 +72,36 @@ public static class SqlAstQueryRewriter
             sql = Regex.Replace(sql, @"\bCROSS\s+JOIN\s+LATERAL\b", "CROSS APPLY", RegexOptions.IgnoreCase);
             sql = Regex.Replace(sql, @"\bLEFT\s+(?:OUTER\s+)?JOIN\s+LATERAL\b", "OUTER APPLY", RegexOptions.IgnoreCase);
             sql = Regex.Replace(sql, @"\bSELECT\b([\s\S]*?)\bLIMIT\s+(\d+)\s*$", "SELECT TOP ($2)$1", RegexOptions.IgnoreCase);
+            sql = Regex.Replace(sql, @"\bEXTRACT\s*\(\s*([a-zA-Z_]+)\s+FROM\s+([^)]+?)\s*\)", "DATEPART($1, $2)", RegexOptions.IgnoreCase);
+            // Преобразуем постфиксное приведение типов PostgreSQL: FUNC(...)::TYPE и col::TYPE -> CAST(... AS TYPE)
+            sql = Regex.Replace(sql,
+                @"((?:[a-zA-Z0-9_]+\s*\([^()]*\))|(?:[a-zA-Z0-9_\]\[]+))::([a-zA-Z0-9_]+(?:\s*\([^)]*\))?)",
+                m =>
+                {
+                    var expr = m.Groups[1].Value;
+                    var pgType = m.Groups[2].Value.ToUpperInvariant();
+                    var msType = pgType switch
+                    {
+                        "INT" or "INT4" or "INTEGER" => "INT",
+                        "BIGINT" or "INT8" => "BIGINT",
+                        "TEXT" or "VARCHAR" => "NVARCHAR(MAX)",
+                        "NUMERIC" => "DECIMAL(18,2)",
+                        _ => pgType
+                    };
+                    return $"CAST({expr} AS {msType})";
+                },
+                RegexOptions.IgnoreCase);
+            // 1. Заменяем LIMIT N -> TOP (N) строго внутри своего собственного подзапроса (не перепрыгивая через скобки)
+            sql = Regex.Replace(sql,
+                @"\(\s*SELECT\b((?:[^()]|\([^()]*\))*?)\bLIMIT\s+(\d+)\s*\)",
+                "(SELECT TOP ($2)$1)",
+                RegexOptions.IgnoreCase);
+
+            // 2. Заменяем LIMIT N -> TOP (N) в конце корневого запроса
+            sql = Regex.Replace(sql,
+                @"\bSELECT\b((?:[^()]|\([^()]*\))*?)\bLIMIT\s+(\d+)\s*$",
+                "SELECT TOP ($2)$1",
+                RegexOptions.IgnoreCase);
         }
         else if (target == DatabaseEngineType.MySql)
         {
@@ -111,7 +141,7 @@ public static class SqlAstQueryRewriter
 
         string FormatSingle(string raw)
         {
-            var clean = raw.Trim('"', '`', '[', ']');
+            var clean = raw.Trim('"', '\u0060', '[', ']');
             if (clean.Equals("NEW", StringComparison.OrdinalIgnoreCase))
                 return target == DatabaseEngineType.MsSql ? "inserted" : "NEW";
             if (clean.Equals("OLD", StringComparison.OrdinalIgnoreCase))
@@ -126,14 +156,32 @@ public static class SqlAstQueryRewriter
             };
         }
 
-        // 1. Обрабатываем составные имена со схемой (public.table / dbo.fn_name) из AST
+        // 1. Универсальная замена схем public.<name> и dbo.<name> на любом уровне вложенности
+        sql = Regex.Replace(sql,
+            @"(?:""?public""?|\[public\]|\u0060public\u0060|""?dbo""?|\[dbo\]|\u0060dbo\u0060)\.(?:""?([a-zA-Z_][a-zA-Z0-9_]*)""?|\[([a-zA-Z_][a-zA-Z0-9_]*)\]|\u0060([a-zA-Z_][a-zA-Z0-9_]*)\u0060)",
+            m =>
+            {
+                var rawTbl = new[] { m.Groups[1].Value, m.Groups[2].Value, m.Groups[3].Value }
+                    .First(s => !string.IsNullOrEmpty(s));
+                var fmtTbl = FormatSingle(rawTbl);
+                return target switch
+                {
+                    DatabaseEngineType.MySql => fmtTbl,
+                    DatabaseEngineType.MsSql => $"[dbo].{fmtTbl}",
+                    DatabaseEngineType.PostgreSql => $"\"public\".{fmtTbl}",
+                    _ => fmtTbl
+                };
+            },
+            RegexOptions.IgnoreCase);
+
+        // 2. Обрабатываем прочие составные имена со схемой из AST
         foreach (var fullObj in collector.QualifiedTables.OrderByDescending(x => x.Length))
         {
             var dotIdx = fullObj.IndexOf('.');
             if (dotIdx <= 0) continue;
 
-            var schema = fullObj[..dotIdx].Trim('"', '`', '[', ']');
-            var name = fullObj[(dotIdx + 1)..].Trim('"', '`', '[', ']');
+            var schema = fullObj[..dotIdx].Trim('"', '\u0060', '[', ']');
+            var name = fullObj[(dotIdx + 1)..].Trim('"', '\u0060', '[', ']');
             bool isDefault = schema.Equals("public", StringComparison.OrdinalIgnoreCase) ||
                              schema.Equals("dbo", StringComparison.OrdinalIgnoreCase);
 
@@ -145,18 +193,18 @@ public static class SqlAstQueryRewriter
                 _ => fullObj
             };
 
-            var pattern = $@"(?:""?{Regex.Escape(schema)}""?|\[{Regex.Escape(schema)}\]|`{Regex.Escape(schema)}`)\.(?:""?{Regex.Escape(name)}""?|\[{Regex.Escape(name)}\]|`{Regex.Escape(name)}`)";
+            var pattern = $@"(?:""?{Regex.Escape(schema)}""?|\[{Regex.Escape(schema)}\]|\u0060{Regex.Escape(schema)}\u0060)\.(?:""?{Regex.Escape(name)}""?|\[{Regex.Escape(name)}\]|\u0060{Regex.Escape(name)}\u0060)";
             sql = Regex.Replace(sql, pattern, replacement, RegexOptions.IgnoreCase);
         }
 
-        // 2. Заменяем оставшиеся идентификаторы из AST вне строковых литералов '...'
+        // 3. Заменяем оставшиеся идентификаторы из AST вне строковых литералов '...'
         var identSet = new HashSet<string>(collector.Identifiers, StringComparer.OrdinalIgnoreCase);
-        sql = Regex.Replace(sql, @"('[^']*')|(\[[^\]]+\]|""[^""]+""|`[^`]+`|\b[a-zA-Z_][a-zA-Z0-9_]*\b)(\s*\()?", m =>
+        sql = Regex.Replace(sql, @"('[^']*')|(\[[^\]]+\]|""[^""]+""|\u0060[^\u0060]+\u0060|\b[a-zA-Z_][a-zA-Z0-9_]*\b)(\s*\()?", m =>
         {
             if (m.Groups[1].Success) return m.Groups[1].Value;
 
             var token = m.Groups[2].Value;
-            var clean = token.Trim('"', '`', '[', ']');
+            var clean = token.Trim('"', '\u0060', '[', ']');
             bool isFuncCall = m.Groups[3].Success;
 
             if (!identSet.Contains(clean))
@@ -182,9 +230,14 @@ public static class SqlAstQueryRewriter
         public HashSet<string> BuiltInFunctions { get; } = new(StringComparer.OrdinalIgnoreCase)
         {
             "NOW", "CURRENT_TIMESTAMP", "GETDATE", "SYSDATETIME", "UTC_TIMESTAMP", "SYSUTCDATETIME",
-            "COALESCE", "ISNULL", "IFNULL", "LENGTH", "CHAR_LENGTH", "LEN", "STRPOS", "CHARINDEX",
-            "LOCATE", "IF", "IIF", "COUNT", "SUM", "AVG", "MIN", "MAX", "SUBSTRING", "CONCAT",
-            "LOWER", "UPPER", "TRIM", "ROUND", "CAST", "CONVERT", "REPEAT", "REPLICATE", "UUID", "NEWID"
+            "COALESCE", "ISNULL", "IFNULL", "NULLIF", "LENGTH", "CHAR_LENGTH", "LEN", "STRPOS", "CHARINDEX",
+            "LOCATE", "IF", "IIF", "COUNT", "SUM", "AVG", "MIN", "MAX", "SUBSTRING", "SUBSTR", "CONCAT", "CONCAT_WS",
+            "LOWER", "UPPER", "TRIM", "LTRIM", "RTRIM", "ROUND", "CEIL", "CEILING", "FLOOR", "ABS", "POWER", "SQRT",
+            "CAST", "CONVERT", "REPEAT", "REPLICATE", "REPLACE", "LEFT", "RIGHT", "REVERSE", "UUID", "NEWID", "GEN_RANDOM_UUID",
+            "EXTRACT", "DATEPART", "DATEDIFF", "DATEADD", "DATE_TRUNC", "TO_CHAR", "TO_DATE", "TO_NUMBER",
+            "ROW_NUMBER", "RANK", "DENSE_RANK", "NTILE", "LAG", "LEAD", "FIRST_VALUE", "LAST_VALUE", "NTH_VALUE",
+            "PERCENTILE_CONT", "PERCENTILE_DISC", "PERCENT_RANK", "CUME_DIST", "STDDEV", "STDDEV_POP", "STDDEV_SAMP",
+            "VARIANCE", "VAR_POP", "VAR_SAMP", "STRING_AGG", "ARRAY_AGG", "GROUP_CONCAT", "JSON_VALUE", "JSON_QUERY"
         };
 
         public override ControlFlow PreVisitTableFactor(TableFactor tableFactor)

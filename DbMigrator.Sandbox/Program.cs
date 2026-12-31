@@ -176,13 +176,18 @@ static List<ProgrammableObject> ParseInputObjects(string rawSql, DatabaseEngineT
     var list = new List<ProgrammableObject>();
     var defaultSchema = source == DatabaseEngineType.PostgreSql ? "public" : "dbo";
 
-    var blocks = Regex.Split(rawSql, @"^\s*(?:GO|DELIMITER\s+//|DELIMITER\s+;)\s*$", RegexOptions.Multiline | RegexOptions.IgnoreCase);
+    // Разделяем по GO, DELIMITER или перед каждым новым CREATE VIEW/FUNCTION/PROCEDURE/TRIGGER
+    var blocks = Regex.Split(
+        rawSql,
+        @"(?:^\s*(?:GO|DELIMITER\s+//|DELIMITER\s+;)\s*$|(?=(?:^|\r?\n)\s*CREATE\s+(?:OR\s+(?:ALTER|REPLACE)\s+)?(?:DEFINER\s*=\s*[^\s]+\s+)?(?:VIEW|FUNCTION|PROCEDURE|TRIGGER)\b))",
+        RegexOptions.Multiline | RegexOptions.IgnoreCase);
 
     int index = 1;
     foreach (var rawBlock in blocks)
     {
         var clean = Regex.Replace(rawBlock, @"^\s*--.*$", "", RegexOptions.Multiline).Trim();
         if (string.IsNullOrWhiteSpace(clean)) continue;
+
 
         var typeMatch = Regex.Match(clean,
             @"CREATE\s+(?:OR\s+(?:ALTER|REPLACE)\s+)?(?:DEFINER\s*=\s*[^\s]+\s+)?(VIEW|FUNCTION|PROCEDURE|TRIGGER)\s+(?:(?:""?(\w+)""?|\[(\w+)\]|`(\w+)`)\.)?(?:""?(\w+)""?|\[(\w+)\]|`(\w+)`)",
@@ -204,20 +209,51 @@ static List<ProgrammableObject> ParseInputObjects(string rawSql, DatabaseEngineT
                 Definition = clean
             });
         }
-        else if (Regex.IsMatch(clean, @"^\s*(?:WITH|SELECT)\b", RegexOptions.IgnoreCase))
+        else if (Regex.IsMatch(clean, @"^\s*(?:WITH|SELECT|INSERT|UPDATE|DELETE)\b", RegexOptions.IgnoreCase))
         {
-            var viewPrefix = source == DatabaseEngineType.MsSql
-                ? $"CREATE VIEW [dbo].[vw_TestQuery_{index}] AS\n"
-                : $"CREATE VIEW vw_test_query_{index} AS\n";
+            bool isDml = Regex.IsMatch(clean, @"\b(?:INSERT\s+INTO|UPDATE\s+\w+\s+SET|DELETE\s+FROM)\b", RegexOptions.IgnoreCase);
 
-            list.Add(new ProgrammableObject
+            if (source == DatabaseEngineType.PostgreSql)
             {
-                SchemaName = defaultSchema,
-                Name = $"vw_test_query_{index}",
-                ObjectType = "VIEW",
-                Definition = viewPrefix + clean
-            });
+                var def = isDml
+                    ? $"CREATE PROCEDURE public.usp_test_query_{index}() LANGUAGE plpgsql AS $$\nBEGIN\n    {clean.TrimEnd(';')};\nEND;\n$$;"
+                    : $"CREATE VIEW public.vw_test_query_{index} AS\n{clean.TrimEnd(';')};";
+
+                list.Add(new ProgrammableObject
+                {
+                    SchemaName = defaultSchema,
+                    Name = isDml ? $"usp_test_query_{index}" : $"vw_test_query_{index}",
+                    ObjectType = isDml ? "PROCEDURE" : "VIEW",
+                    Definition = def
+                });
+            }
+            else if (source == DatabaseEngineType.MySql)
+            {
+                var def = isDml
+                    ? $"CREATE PROCEDURE usp_test_query_{index}()\nBEGIN\n    {clean.TrimEnd(';')};\nEND;"
+                    : $"CREATE VIEW vw_test_query_{index} AS\n{clean.TrimEnd(';')};";
+
+                list.Add(new ProgrammableObject
+                {
+                    SchemaName = defaultSchema,
+                    Name = isDml ? $"usp_test_query_{index}" : $"vw_test_query_{index}",
+                    ObjectType = isDml ? "PROCEDURE" : "VIEW",
+                    Definition = def
+                });
+            }
+            else
+            {
+                list.Add(new ProgrammableObject
+                {
+                    SchemaName = defaultSchema,
+                    Name = $"usp_TestQuery_{index}",
+                    ObjectType = "PROCEDURE",
+                    Definition = $"CREATE PROCEDURE [dbo].[usp_TestQuery_{index}] AS\nBEGIN\n    SET NOCOUNT ON;\n    {clean.TrimEnd(';')};\nEND;"
+                });
+            }
         }
+
+
 
         index++;
     }

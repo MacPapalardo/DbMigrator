@@ -234,31 +234,88 @@ public class PlPgSqlToMySqlTranslator : IProgrammabilityTranslator
         MigrationOptions options,
         Dictionary<string, ProgrammableObject> triggerFuncs)
     {
-        var m = Regex.Match(obj.Definition,
-            @"CREATE\s+TRIGGER\s+""?(\w+)""?\s+(BEFORE|AFTER|INSTEAD\s+OF)\s+([\w\sOR]+?)\s+ON\s+(?:""?(\w+)""?\.)?""?(\w+)""?[\s\S]*?EXECUTE\s+(?:FUNCTION|PROCEDURE)\s+(?:""?(\w+)""?\.)?""?(\w+)""?\s*\(",
+        var raw = obj.Definition;
+        var m = Regex.Match(raw,
+            @"CREATE\s+TRIGGER\s+""?(\w+)""?\s+(BEFORE|AFTER|INSTEAD\s+OF)\s+([\w\sOR,]+?)\s+ON\s+(?:""?(\w+)""?\.)?""?(\w+)""?[\s\S]*?EXECUTE\s+(?:FUNCTION|PROCEDURE)\s+(?:""?(\w+)""?\.)?""?(\w+)""?\s*\(",
             RegexOptions.IgnoreCase);
 
         if (!m.Success)
-            return new ConvertedProgrammableObject($"{obj.SchemaName}.{obj.Name}", "TRIGGER", $"/*\n{obj.Definition}\n*/", false, "Не удалось разобрать триггер PostgreSQL.");
+            return new ConvertedProgrammableObject($"{obj.SchemaName}.{obj.Name}", "TRIGGER", $"/*\n{raw}\n*/", false, "Не удалось разобрать триггер PostgreSQL.");
 
         var timing = m.Groups[2].Value.ToUpperInvariant().Contains("INSTEAD") ? "BEFORE" : m.Groups[2].Value.ToUpperInvariant();
-        var events = Regex.Split(m.Groups[3].Value, @"\bOR\b", RegexOptions.IgnoreCase)
+        var cleanEventsRaw = Regex.Replace(m.Groups[3].Value, @"\bOF\s+[\s\S]+$", "", RegexOptions.IgnoreCase);
+        var events = Regex.Split(cleanEventsRaw, @"\bOR\b", RegexOptions.IgnoreCase)
             .Select(e => e.Trim().ToUpperInvariant())
             .Where(e => e is "INSERT" or "UPDATE" or "DELETE").ToList();
 
         var myTable = FormatObjName(string.IsNullOrWhiteSpace(m.Groups[4].Value) ? obj.SchemaName : m.Groups[4].Value, m.Groups[5].Value, options);
+        var funcSchema = m.Groups[6].Value;
         var funcName = m.Groups[7].Value;
 
-        triggerFuncs.TryGetValue(funcName, out var fnObj);
+        var whenMatch = Regex.Match(raw, @"\bWHEN\s*\(([\s\S]+?)\)\s*EXECUTE\b", RegexOptions.IgnoreCase);
+
+        ProgrammableObject? fnObj = null;
+        if (!string.IsNullOrWhiteSpace(funcSchema))
+            triggerFuncs.TryGetValue($"{funcSchema}.{funcName}", out fnObj);
+        fnObj ??= triggerFuncs.GetValueOrDefault(funcName);
+
         if (fnObj == null)
-            return new ConvertedProgrammableObject($"{obj.SchemaName}.{obj.Name}", "TRIGGER", $"/*\n{obj.Definition}\n*/", false, $"Не найдена функция триггера {funcName}.");
+            return new ConvertedProgrammableObject($"{obj.SchemaName}.{obj.Name}", "TRIGGER", $"/*\n{raw}\n*/", false, $"Не найдена функция триггера {funcName}.");
 
         if (!PlPgSqlNativeAstTranslator.TryTranslateRoutine(fnObj.Definition, DatabaseEngineType.MySql, options, Array.Empty<string>(), out var decls, out var handlers, out var bodySql))
         {
             var bodyMatch = Regex.Match(fnObj.Definition, @"AS\s+\$([^$]*)\$([\s\S]*?)\$\1\$", RegexOptions.IgnoreCase);
             var rawBody = bodyMatch.Success ? bodyMatch.Groups[2].Value : "";
-            rawBody = Regex.Replace(rawBody, @"\bRETURN\s+(?:COALESCE\s*\(\s*NEW\s*,\s*OLD\s*\)|NEW|OLD)\s*;", "", RegexOptions.IgnoreCase);
+            rawBody = Regex.Replace(rawBody, @"\bRETURN\s+(?:COALESCE\s*\(\s*NEW\s*,\s*OLD\s*\)|NEW|OLD|NULL)\s*;", "", RegexOptions.IgnoreCase);
             (decls, handlers, bodySql) = TranslatePlPgSqlBlock(rawBody, options);
+        }
+
+        // Адаптируем LATERAL (VALUES (...), (...)) AS v(c1, c2, c3) -> JOIN (SELECT ... AS c1, ... UNION ALL SELECT ...) AS v ON 1=1 для MySQL
+        bodySql = Regex.Replace(bodySql,
+            @"(?:CROSS\s+JOIN\s+LATERAL|LEFT\s+JOIN\s+LATERAL)\s*\(\s*VALUES\s*([\s\S]+?)\)\s*(?:AS\s+)?\u0060?(\w+)\u0060?\s*\(([^)]+)\)(?:\s+ON\s+TRUE)?",
+            match =>
+            {
+                var valuesRaw = match.Groups[1].Value.Trim();
+                var alias = _mapper.FormatIdentifier(match.Groups[2].Value, options);
+                var colNames = SplitTopLevelCommas(match.Groups[3].Value)
+                    .Select(c => _mapper.FormatIdentifier(c.Trim().Trim('\u0060', '"'), options))
+                    .ToList();
+
+                // Разбиваем строки VALUES (...), (...) на отдельные кортежи
+                var tuples = Regex.Matches(valuesRaw, @"\(([^()]+(?:\([^()]*\)[^()]*)*)\)");
+                var selectBranches = new List<string>();
+                for (int i = 0; i < tuples.Count; i++)
+                {
+                    var items = SplitTopLevelCommas(tuples[i].Groups[1].Value);
+                    if (i == 0 && items.Count == colNames.Count)
+                    {
+                        var aliased = items.Select((val, idx) => $"{val.Trim()} AS {colNames[idx]}");
+                        selectBranches.Add($"SELECT {string.Join(", ", aliased)}");
+                    }
+                    else
+                    {
+                        selectBranches.Add($"SELECT {string.Join(", ", items.Select(x => x.Trim()))}");
+                    }
+                }
+
+                return $"INNER JOIN (\n        {string.Join("\n        UNION ALL\n        ", selectBranches)}\n    ) AS {alias} ON 1 = 1";
+            },
+            RegexOptions.IgnoreCase);
+
+        // Заменяем IS DISTINCT FROM на null-safe сравнение MySQL: NOT (a <=> b)
+        bodySql = Regex.Replace(bodySql,
+            @"(\u0060?[\w.]+\u0060?)\s+IS\s+DISTINCT\s+FROM\s+(\u0060?[\w.]+\u0060?)",
+            "NOT ($1 <=> $2)",
+            RegexOptions.IgnoreCase);
+
+        if (whenMatch.Success)
+        {
+            var rawWhen = whenMatch.Groups[1].Value.Trim();
+            if (!rawWhen.Contains("*", StringComparison.Ordinal))
+            {
+                var translatedWhen = TranslatePgExpressions(rawWhen, options);
+                bodySql = $"IF ({translatedWhen}) THEN\n{Indent(bodySql.Trim())}\nEND IF;";
+            }
         }
 
         var sb = new StringBuilder();
@@ -392,7 +449,7 @@ public class PlPgSqlToMySqlTranslator : IProgrammabilityTranslator
         sql = Regex.Replace(sql, @"\bCOALESCE\s*\(", "IFNULL(", RegexOptions.IgnoreCase);
         sql = Regex.Replace(sql, @"\bLENGTH\s*\(", "CHAR_LENGTH(", RegexOptions.IgnoreCase);
         sql = Regex.Replace(sql, @"\bgen_random_uuid\s*\(\s*\)", "UUID()", RegexOptions.IgnoreCase);
-        sql = Regex.Replace(sql, @"\bSQLERRM\b", "v_err_msg", RegexOptions.IgnoreCase);
+        sql = Regex.Replace(sql, @"""?\bSQLERRM\b""?", "v_err_msg", RegexOptions.IgnoreCase);
         sql = Regex.Replace(sql, @"\bILIKE\b", "LIKE", RegexOptions.IgnoreCase);
         sql = Regex.Replace(sql, @"\bSTRPOS\s*\(\s*([^,]+?)\s*,\s*([^)]+?)\s*\)", "LOCATE($2, $1)", RegexOptions.IgnoreCase);
 

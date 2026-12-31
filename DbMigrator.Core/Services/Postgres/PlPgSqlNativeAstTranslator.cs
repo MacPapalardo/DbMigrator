@@ -62,6 +62,19 @@ public static class PlPgSqlNativeAstTranslator
                 }
             }
 
+            // Собираем имена выходных колонок из RETURNS TABLE(...), чтобы не объявлять их как локальные DECLARE
+            var returnTableCols = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var retTableMatch = Regex.Match(fullCreateRoutineSql, @"\bRETURNS\s+TABLE\s*\(([\s\S]*?)\)\s*(?:LANGUAGE|AS\b)", RegexOptions.IgnoreCase);
+            if (retTableMatch.Success)
+            {
+                foreach (var colDef in retTableMatch.Groups[1].Value.Split(','))
+                {
+                    var colMatch = Regex.Match(colDef.Trim(), @"^""?([a-zA-Z_]\w*)""?\s+");
+                    if (colMatch.Success)
+                        returnTableCols.Add(colMatch.Groups[1].Value);
+                }
+            }
+
             if (funcNode.TryGetProperty("datums", out var datumsArr) && datumsArr.ValueKind == JsonValueKind.Array)
             {
                 foreach (var item in datumsArr.EnumerateArray())
@@ -72,34 +85,42 @@ public static class PlPgSqlNativeAstTranslator
                     if (string.IsNullOrWhiteSpace(refName) || refName.StartsWith('$') || SystemVars.Contains(refName))
                         continue;
 
+                    // Если имя совпадает с входным параметром — оставляем его в KnownVars, но не создаём DECLARE
+                    if (ctx.ParameterNames.Contains(refName))
+                    {
+                        ctx.KnownVars[refName] = ctx.NormalizeVar(refName);
+                        continue;
+                    }
+
+                    // Если это выходная колонка RETURNS TABLE (не являющаяся входным параметром) — пропускаем DECLARE
+                    if (returnTableCols.Contains(refName))
+                        continue;
+
                     var targetVar = ctx.NormalizeVar(refName);
                     ctx.KnownVars[refName] = targetVar;
 
-                    if (!ctx.ParameterNames.Contains(refName))
+                    var pgType = ExtractDataType(varNode);
+                    var mappedType = ctx.MapDataType(pgType);
+                    string? defaultExpr = null;
+
+                    if (varNode.TryGetProperty("default_val", out var defNode) &&
+                        defNode.TryGetProperty("PLpgSQL_expr", out var defExprNode) &&
+                        defExprNode.TryGetProperty("query", out var defQuery))
                     {
-                        var pgType = ExtractDataType(varNode);
-                        var mappedType = ctx.MapDataType(pgType);
-                        string? defaultExpr = null;
+                        var rawDef = defQuery.GetString() ?? "";
+                        rawDef = Regex.Replace(rawDef, @"^\s*SELECT\s+", "", RegexOptions.IgnoreCase).Trim();
+                        defaultExpr = ctx.TranslateExpression(rawDef);
+                    }
 
-                        if (varNode.TryGetProperty("default_val", out var defNode) &&
-                            defNode.TryGetProperty("PLpgSQL_expr", out var defExprNode) &&
-                            defExprNode.TryGetProperty("query", out var defQuery))
-                        {
-                            var rawDef = defQuery.GetString() ?? "";
-                            rawDef = Regex.Replace(rawDef, @"^\s*SELECT\s+", "", RegexOptions.IgnoreCase).Trim();
-                            defaultExpr = ctx.TranslateExpression(rawDef);
-                        }
-
-                        if (targetEngine == DatabaseEngineType.MsSql)
-                        {
-                            var defSuffix = defaultExpr != null ? $" = {defaultExpr}" : "";
-                            targetDeclarations.Add($"DECLARE {targetVar} {mappedType}{defSuffix};");
-                        }
-                        else if (targetEngine == DatabaseEngineType.MySql)
-                        {
-                            var defSuffix = defaultExpr != null ? $" DEFAULT {defaultExpr}" : "";
-                            targetDeclarations.Add($"DECLARE {targetVar} {mappedType}{defSuffix};");
-                        }
+                    if (targetEngine == DatabaseEngineType.MsSql)
+                    {
+                        var defSuffix = defaultExpr != null ? $" = {defaultExpr}" : "";
+                        targetDeclarations.Add($"DECLARE {targetVar} {mappedType}{defSuffix};");
+                    }
+                    else if (targetEngine == DatabaseEngineType.MySql)
+                    {
+                        var defSuffix = defaultExpr != null ? $" DEFAULT {defaultExpr}" : "";
+                        targetDeclarations.Add($"DECLARE {targetVar} {mappedType}{defSuffix};");
                     }
                 }
             }
@@ -119,6 +140,11 @@ public static class PlPgSqlNativeAstTranslator
 
             var rendered = RenderBlock(rootBlock, ctx);
             bodySb.Append(rendered);
+
+            if (targetEngine == DatabaseEngineType.MySql && ctx.MySqlHandlers.Count != 0)
+            {
+                targetDeclarations.Insert(0, "DECLARE v_err_msg TEXT DEFAULT '';");
+            }
 
             targetHandlers.AddRange(ctx.MySqlHandlers);
             targetBodySql = bodySb.ToString().Trim();
@@ -186,7 +212,8 @@ public static class PlPgSqlNativeAstTranslator
 
             if (ctx.Target == DatabaseEngineType.MySql)
             {
-                ctx.MySqlHandlers.Add($"DECLARE EXIT HANDLER FOR SQLEXCEPTION BEGIN GET DIAGNOSTICS CONDITION 1 v_err_msg = MESSAGE_TEXT; {catchCode.Replace("\n", " ")} END;");
+                var cleanCatch = Regex.Replace(catchCode, @"\u0060?sqlerrm\u0060?", "v_err_msg", RegexOptions.IgnoreCase);
+                ctx.MySqlHandlers.Add($"DECLARE EXIT HANDLER FOR SQLEXCEPTION BEGIN GET DIAGNOSTICS CONDITION 1 v_err_msg = MESSAGE_TEXT; {cleanCatch.Replace("\n", " ")} END;");
                 return tryCode;
             }
         }
@@ -428,8 +455,15 @@ public static class PlPgSqlNativeAstTranslator
         if (innerMatch.Success)
             rawQuery = innerMatch.Groups[1].Value.Trim();
 
-        if (SqlAstQueryRewriter.TryRewriteSelectQuery(rawQuery, DatabaseEngineType.PostgreSql, ctx.Target, ctx.Options, out var astSql))
+        // Проверяем, не ссылается ли запрос на локальные переменные PL/pgSQL или временные таблицы
+        bool usesLocalVarsOrTemp = ctx.KnownVars.Keys.Any(v => Regex.IsMatch(rawQuery, $@"\b{Regex.Escape(v)}\b", RegexOptions.IgnoreCase)) ||
+                                   ctx.TempTables.Any(t => Regex.IsMatch(rawQuery, $@"\b{Regex.Escape(t)}\b", RegexOptions.IgnoreCase));
+
+        if (!usesLocalVarsOrTemp &&
+            SqlAstQueryRewriter.TryRewriteSelectQuery(rawQuery, DatabaseEngineType.PostgreSql, ctx.Target, ctx.Options, out var astSql))
+        {
             return astSql + ";";
+        }
 
         return ctx.TranslateExpression(rawQuery) + ";";
     }
@@ -466,11 +500,19 @@ public static class PlPgSqlNativeAstTranslator
                 : $"DROP TEMPORARY TABLE IF EXISTS {ctx.FormatIdentifier(rawName)};";
         }
 
-        if (SqlAstQueryRewriter.TryRewriteSelectQuery(rawSql, DatabaseEngineType.PostgreSql, ctx.Target, ctx.Options, out var astSelect))
+        bool usesLocalVarsOrTemp = ctx.KnownVars.Keys.Any(v => Regex.IsMatch(rawSql, $@"\b{Regex.Escape(v)}\b", RegexOptions.IgnoreCase)) ||
+                                   ctx.TempTables.Any(t => Regex.IsMatch(rawSql, $@"\b{Regex.Escape(t)}\b", RegexOptions.IgnoreCase));
+
+        if (!usesLocalVarsOrTemp &&
+            SqlAstQueryRewriter.TryRewriteSelectQuery(rawSql, DatabaseEngineType.PostgreSql, ctx.Target, ctx.Options, out var astSelect))
+        {
             return astSelect + ";";
+        }
 
         return ctx.TranslateExpression(rawSql) + ";";
     }
+
+    
 
     private static string RenderPerform(JsonElement node, AstCtx ctx)
     {
@@ -503,7 +545,21 @@ public static class PlPgSqlNativeAstTranslator
     private static string TranslateTempCols(string colsRaw, AstCtx ctx)
     {
         var list = new List<string>();
-        foreach (var part in colsRaw.Split(','))
+        var parts = new List<string>();
+        int depth = 0, start = 0;
+        for (int i = 0; i != colsRaw.Length; i++)
+        {
+            if (colsRaw[i] == '(') depth++;
+            else if (colsRaw[i] == ')') depth--;
+            else if (colsRaw[i] == ',' && depth == 0)
+            {
+                parts.Add(colsRaw[start..i]);
+                start = i + 1;
+            }
+        }
+        parts.Add(colsRaw[start..]);
+
+        foreach (var part in parts)
         {
             var m = Regex.Match(part.Trim(), @"^""?(\w+)""?\s+(.+)$");
             if (m.Success)
@@ -616,22 +672,32 @@ public static class PlPgSqlNativeAstTranslator
 
             if (Target == DatabaseEngineType.MsSql)
             {
-                sql = Regex.Replace(sql, @"\(\s*CURRENT_TIMESTAMP\s+AT\s+TIME\s+ZONE\s+'UTC'\s*\)", "SYSUTCDATETIME()", RegexOptions.IgnoreCase);
+                sql = Regex.Replace(sql, @"\(?\s*CURRENT_TIMESTAMP\s+AT\s+TIME\s+ZONE\s+'UTC'\s*\)?", "SYSUTCDATETIME()", RegexOptions.IgnoreCase);
+                sql = Regex.Replace(sql, @"\btimezone\s*\(\s*'UTC'\s*,\s*CURRENT_TIMESTAMP\s*\)", "SYSUTCDATETIME()", RegexOptions.IgnoreCase);
                 sql = Regex.Replace(sql, @"\bCURRENT_TIMESTAMP\b", "SYSDATETIME()", RegexOptions.IgnoreCase);
                 sql = Regex.Replace(sql, @"\bCOALESCE\s*\(", "ISNULL(", RegexOptions.IgnoreCase);
                 sql = Regex.Replace(sql, @"\bLENGTH\s*\(", "LEN(", RegexOptions.IgnoreCase);
-                sql = Regex.Replace(sql, @"\bSQLERRM\b", "ERROR_MESSAGE()", RegexOptions.IgnoreCase);
+                sql = Regex.Replace(sql, @"""?\bSQLERRM\b""?", "ERROR_MESSAGE()", RegexOptions.IgnoreCase);
                 sql = Regex.Replace(sql, @"\bSTRPOS\s*\(\s*([^,]+?)\s*,\s*([^)]+?)\s*\)", "CHARINDEX($2, $1)", RegexOptions.IgnoreCase);
+                sql = Regex.Replace(sql, @"\bTRUE\b", "1", RegexOptions.IgnoreCase);
+                sql = Regex.Replace(sql, @"\bFALSE\b", "0", RegexOptions.IgnoreCase);
                 sql = Regex.Replace(sql, @"\bNEW\.", "inserted.", RegexOptions.IgnoreCase);
                 sql = Regex.Replace(sql, @"\bOLD\.", "deleted.", RegexOptions.IgnoreCase);
+
+                // Переводим PostgreSQL DELETE FROM tbl [AS] alias USING other [AS] other_alias WHERE cond -> DELETE alias FROM tbl AS alias INNER JOIN other AS other_alias ON cond
+                sql = Regex.Replace(sql,
+                    @"\bDELETE\s+FROM\s+((?:\[[^\]]+\]|[a-zA-Z0-9_]+)(?:\.(?:\[[^\]]+\]|[a-zA-Z0-9_]+))?)\s+(?:AS\s+)?(\[[^\]]+\]|[a-zA-Z0-9_]+)\s+USING\s+((?:\[[^\]]+\]|[a-zA-Z0-9_]+)(?:\.(?:\[[^\]]+\]|[a-zA-Z0-9_]+))?)\s+(?:AS\s+)?(\[[^\]]+\]|[a-zA-Z0-9_]+)\s+WHERE\s+([\s\S]+?)(?=;|$)",
+                    "DELETE $2 FROM $1 AS $2 INNER JOIN $3 AS $4 ON $5",
+                    RegexOptions.IgnoreCase);
             }
             else
             {
-                sql = Regex.Replace(sql, @"\(\s*CURRENT_TIMESTAMP\s+AT\s+TIME\s+ZONE\s+'UTC'\s*\)", "UTC_TIMESTAMP()", RegexOptions.IgnoreCase);
+                sql = Regex.Replace(sql, @"\(?\s*CURRENT_TIMESTAMP\s+AT\s+TIME\s+ZONE\s+'UTC'\s*\)?", "UTC_TIMESTAMP()", RegexOptions.IgnoreCase);
+                sql = Regex.Replace(sql, @"\btimezone\s*\(\s*'UTC'\s*,\s*CURRENT_TIMESTAMP\s*\)", "UTC_TIMESTAMP()", RegexOptions.IgnoreCase);
                 sql = Regex.Replace(sql, @"\bCURRENT_TIMESTAMP\b", "NOW()", RegexOptions.IgnoreCase);
                 sql = Regex.Replace(sql, @"\bCOALESCE\s*\(", "IFNULL(", RegexOptions.IgnoreCase);
                 sql = Regex.Replace(sql, @"\bLENGTH\s*\(", "CHAR_LENGTH(", RegexOptions.IgnoreCase);
-                sql = Regex.Replace(sql, @"\bSQLERRM\b", "v_err_msg", RegexOptions.IgnoreCase);
+                sql = Regex.Replace(sql, @"""?\bSQLERRM\b""?", "v_err_msg", RegexOptions.IgnoreCase);
                 sql = Regex.Replace(sql, @"\bSTRPOS\s*\(\s*([^,]+?)\s*,\s*([^)]+?)\s*\)", "LOCATE($2, $1)", RegexOptions.IgnoreCase);
             }
 

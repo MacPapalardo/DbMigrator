@@ -53,6 +53,36 @@ public class PlPgSqlToTSqlTranslator : IProgrammabilityTranslator
         return results;
     }
 
+    private static string ReplacePositionalGroupBy(string viewSql)
+    {
+        return Regex.Replace(viewSql,
+            @"\bSELECT\s+([\s\S]+?)\s+FROM\b([\s\S]+?)\bGROUP\s+BY\s+([^\r\n;]+)",
+            m =>
+            {
+                var selectPart = m.Groups[1].Value;
+                var middlePart = m.Groups[2].Value;
+                var groupByPart = m.Groups[3].Value;
+
+                if (!Regex.IsMatch(groupByPart, @"\b\d+\b"))
+                    return m.Value;
+
+                var selectExprs = SplitTopLevelCommas(selectPart)
+                    .Select(s => Regex.Replace(s.Trim(), @"\s+AS\s+(?:\[[^\]]+\]|""[^""]+""|\w+)\s*$", "", RegexOptions.IgnoreCase).Trim())
+                    .ToList();
+
+                var newGroups = SplitTopLevelCommas(groupByPart).Select(g =>
+                {
+                    var trimmed = g.Trim();
+                    if (int.TryParse(trimmed, out int pos) && pos >= 1 && pos <= selectExprs.Count)
+                        return selectExprs[pos - 1];
+                    return trimmed;
+                });
+
+                return $"SELECT {selectPart} FROM{middlePart}GROUP BY {string.Join(", ", newGroups)}";
+            },
+            RegexOptions.IgnoreCase);
+    }
+
     public string FormatSqlDocument(IEnumerable<ConvertedProgrammableObject> items, string headerTitle)
     {
         var list = items.ToList();
@@ -121,6 +151,7 @@ public class PlPgSqlToTSqlTranslator : IProgrammabilityTranslator
                     options,
                     out var astSelect))
             {
+                astSelect = ReplacePositionalGroupBy(astSelect);
                 return new ConvertedProgrammableObject(
                     $"{obj.SchemaName}.{obj.Name}",
                     "VIEW",
@@ -137,10 +168,12 @@ public class PlPgSqlToTSqlTranslator : IProgrammabilityTranslator
 
         sql = TranslateSqlExpressions(sql, options);
         sql = Regex.Replace(sql, @"\bSELECT\b([\s\S]*?)\bLIMIT\s+(\d+)\s*;?\s*$", "SELECT TOP ($2)$1", RegexOptions.IgnoreCase);
+        sql = ReplacePositionalGroupBy(sql);
         sql = sql.Trim().TrimEnd(';');
 
         return new ConvertedProgrammableObject($"{obj.SchemaName}.{obj.Name}", "VIEW", sql, true);
     }
+
     private ConvertedProgrammableObject ConvertFunction(ProgrammableObject obj, MigrationOptions options)
     {
         var raw = obj.Definition;
@@ -271,7 +304,7 @@ public class PlPgSqlToTSqlTranslator : IProgrammabilityTranslator
     {
         var raw = obj.Definition;
         var m = Regex.Match(raw,
-            @"CREATE\s+TRIGGER\s+""?(\w+)""?\s+(BEFORE|AFTER|INSTEAD\s+OF)\s+([\w\sOR]+?)\s+ON\s+(?:""?(\w+)""?\.)?""?(\w+)""?[\s\S]*?EXECUTE\s+(?:FUNCTION|PROCEDURE)\s+(?:""?(\w+)""?\.)?""?(\w+)""?\s*\(",
+            @"CREATE\s+TRIGGER\s+""?(\w+)""?\s+(BEFORE|AFTER|INSTEAD\s+OF)\s+([\w\sOR,]+?)\s+ON\s+(?:""?(\w+)""?\.)?""?(\w+)""?[\s\S]*?EXECUTE\s+(?:FUNCTION|PROCEDURE)\s+(?:""?(\w+)""?\.)?""?(\w+)""?\s*\(",
             RegexOptions.IgnoreCase);
 
         if (!m.Success)
@@ -288,6 +321,13 @@ public class PlPgSqlToTSqlTranslator : IProgrammabilityTranslator
         var tblName = _mapper.FormatIdentifier(m.Groups[5].Value, options);
         var funcSchema = m.Groups[6].Value;
         var funcName = m.Groups[7].Value;
+
+        // Извлекаем переходные таблицы PostgreSQL: REFERENCING NEW TABLE AS new_rows / OLD TABLE AS old_rows
+        var newTableMatch = Regex.Match(raw, @"\bREFERENCING\s+[\s\S]*?\bNEW\s+TABLE\s+(?:AS\s+)?""?(\w+)""?", RegexOptions.IgnoreCase);
+        var oldTableMatch = Regex.Match(raw, @"\bREFERENCING\s+[\s\S]*?\bOLD\s+TABLE\s+(?:AS\s+)?""?(\w+)""?", RegexOptions.IgnoreCase);
+
+        // Извлекаем условие WHEN (...) из шапки CREATE TRIGGER (если оно задано и не является общим OLD.* IS DISTINCT FROM NEW.*)
+        var whenMatch = Regex.Match(raw, @"\bWHEN\s*\(([\s\S]+?)\)\s*EXECUTE\b", RegexOptions.IgnoreCase);
 
         ProgrammableObject? fnObj = null;
         if (!string.IsNullOrWhiteSpace(funcSchema))
@@ -309,11 +349,36 @@ public class PlPgSqlToTSqlTranslator : IProgrammabilityTranslator
                 "Не удалось прочитать тело триггерной функции.");
         }
 
+        // Если в триггерной функции PostgreSQL используется RETURN NULL при DELETE -> в MS SQL это INSTEAD OF DELETE
+        bool isSoftDeleteCancel = Regex.IsMatch(fnObj.Definition, @"\bRETURN\s+NULL\s*;", RegexOptions.IgnoreCase)
+                                  && eventsRaw.Contains("DELETE", StringComparison.OrdinalIgnoreCase);
+
         if (!PlPgSqlNativeAstTranslator.TryTranslateRoutine(fnObj.Definition, DatabaseEngineType.MsSql, options, Array.Empty<string>(), out _, out _, out var translatedBody))
         {
-            var fnBody = Regex.Replace(bodyMatch.Groups[2].Value, @"\bRETURN\s+(?:COALESCE\s*\(\s*NEW\s*,\s*OLD\s*\)|NEW|OLD)\s*;", "", RegexOptions.IgnoreCase);
+            var fnBody = Regex.Replace(bodyMatch.Groups[2].Value, @"\bRETURN\s+(?:COALESCE\s*\(\s*NEW\s*,\s*OLD\s*\)|NEW|OLD|NULL)\s*;", "", RegexOptions.IgnoreCase);
             translatedBody = TranslatePlPgSqlBlock(fnBody, options, isTableFunction: false);
         }
+
+        // Заменяем имена переходных таблиц REFERENCING NEW/OLD TABLE на inserted / deleted
+        if (newTableMatch.Success)
+        {
+            var rawNewAlias = newTableMatch.Groups[1].Value;
+            var formattedNewAlias = _mapper.FormatIdentifier(rawNewAlias, options);
+            translatedBody = translatedBody.Replace(formattedNewAlias, "inserted");
+            translatedBody = Regex.Replace(translatedBody, $@"\b{Regex.Escape(rawNewAlias)}\b", "inserted", RegexOptions.IgnoreCase);
+        }
+        if (oldTableMatch.Success)
+        {
+            var rawOldAlias = oldTableMatch.Groups[1].Value;
+            var formattedOldAlias = _mapper.FormatIdentifier(rawOldAlias, options);
+            translatedBody = translatedBody.Replace(formattedOldAlias, "deleted");
+            translatedBody = Regex.Replace(translatedBody, $@"\b{Regex.Escape(rawOldAlias)}\b", "deleted", RegexOptions.IgnoreCase);
+        }
+
+        // Убираем RETURN NULL; если оно попало из AST, и переводим TRUE/FALSE -> 1/0
+        translatedBody = Regex.Replace(translatedBody, @"\bRETURN\s+NULL\s*;", "", RegexOptions.IgnoreCase);
+        translatedBody = Regex.Replace(translatedBody, @"\bTRUE\b", "1", RegexOptions.IgnoreCase);
+        translatedBody = Regex.Replace(translatedBody, @"\bFALSE\b", "0", RegexOptions.IgnoreCase);
 
         var newAssignments = new List<string>();
         translatedBody = Regex.Replace(translatedBody,
@@ -332,9 +397,46 @@ public class PlPgSqlToTSqlTranslator : IProgrammabilityTranslator
             translatedBody = $"{updateStmt}\n{translatedBody}".Trim();
         }
 
-        string msTiming = timingRaw.Contains("INSTEAD") ? "INSTEAD OF" : "AFTER";
-        var eventsList = Regex.Split(eventsRaw, @"\bOR\b")
-            .Select(e => e.Trim())
+        // Если в шапке триггера было условие WHEN (...) с конкретными полями (не OLD.* IS DISTINCT FROM NEW.*)
+        if (whenMatch.Success)
+        {
+            var rawWhen = whenMatch.Groups[1].Value.Trim();
+            if (!rawWhen.Contains("*", StringComparison.Ordinal))
+            {
+                var translatedWhen = TranslateSqlExpressions(rawWhen, options);
+                translatedBody = $"IF ({translatedWhen})\nBEGIN\n{Indent(translatedBody.Trim())}\nEND;";
+            }
+        }
+
+        // Если в теле триггера используются NEW.[Col] и OLD.[Col] (из строкового триггера PG) — заменяем на inserted/deleted и подключаем их во FROM
+        bool hasNewRef = Regex.IsMatch(translatedBody, @"\bNEW\.", RegexOptions.IgnoreCase);
+        bool hasOldRef = Regex.IsMatch(translatedBody, @"\bOLD\.", RegexOptions.IgnoreCase);
+
+        if (hasNewRef || hasOldRef)
+        {
+            translatedBody = Regex.Replace(translatedBody, @"\bNEW\.", "i.", RegexOptions.IgnoreCase);
+            translatedBody = Regex.Replace(translatedBody, @"\bOLD\.", "d.", RegexOptions.IgnoreCase);
+            translatedBody = Regex.Replace(translatedBody, @"\binserted\.", "i.", RegexOptions.IgnoreCase);
+            translatedBody = Regex.Replace(translatedBody, @"\bdeleted\.", "d.", RegexOptions.IgnoreCase);
+
+            // Если это SELECT ... FROM (VALUES ...) без таблиц inserted/deleted во FROM
+            if (Regex.IsMatch(translatedBody, @"\bFROM\s*\(\s*VALUES\b", RegexOptions.IgnoreCase))
+            {
+                var pkGuess = Regex.Match(translatedBody, @"\bi\.(\[[^\]]*Id\])", RegexOptions.IgnoreCase);
+                string joinClause = hasNewRef && hasOldRef
+                    ? (pkGuess.Success
+                        ? $"FROM inserted AS i INNER JOIN deleted AS d ON i.{pkGuess.Groups[1].Value} = d.{pkGuess.Groups[1].Value} CROSS APPLY ("
+                        : "FROM inserted AS i CROSS JOIN deleted AS d CROSS APPLY (")
+                    : (hasNewRef ? "FROM inserted AS i CROSS APPLY (" : "FROM deleted AS d CROSS APPLY (");
+
+                translatedBody = Regex.Replace(translatedBody, @"\bFROM\s*\(\s*VALUES\b", $"{joinClause}\n            VALUES", RegexOptions.IgnoreCase);
+            }
+        }
+
+        string msTiming = (timingRaw.Contains("INSTEAD") || isSoftDeleteCancel) ? "INSTEAD OF" : "AFTER";
+        var cleanEventsRaw = Regex.Replace(eventsRaw, @"\bOF\s+[\s\S]+$", "", RegexOptions.IgnoreCase);
+        var eventsList = Regex.Split(cleanEventsRaw, @"\bOR\b", RegexOptions.IgnoreCase)
+            .Select(e => e.Trim().ToUpperInvariant())
             .Where(e => e is "INSERT" or "UPDATE" or "DELETE");
 
         var sb = new StringBuilder();
@@ -344,7 +446,7 @@ public class PlPgSqlToTSqlTranslator : IProgrammabilityTranslator
         sb.AppendLine("AS");
         sb.AppendLine("BEGIN");
         sb.AppendLine("    SET NOCOUNT ON;");
-        sb.AppendLine(Indent(translatedBody));
+        sb.AppendLine(Indent(translatedBody.Trim()));
         sb.AppendLine("END;");
 
         return new ConvertedProgrammableObject($"{obj.SchemaName}.{obj.Name}", "TRIGGER", sb.ToString(), true);
@@ -522,7 +624,7 @@ public class PlPgSqlToTSqlTranslator : IProgrammabilityTranslator
             return $"[dbo].{fn}(";
         }, RegexOptions.IgnoreCase);
 
-        // 4. Функции Postgres -> T-SQL
+        // 4. Функции и булевы литералы Postgres -> T-SQL
         sql = Regex.Replace(sql, @"\(\s*CURRENT_TIMESTAMP\s+AT\s+TIME\s+ZONE\s+'UTC'\s*\)", "SYSUTCDATETIME()", RegexOptions.IgnoreCase);
         sql = Regex.Replace(sql, @"\bCURRENT_TIMESTAMP\b", "SYSDATETIME()", RegexOptions.IgnoreCase);
         sql = Regex.Replace(sql, @"\bNOW\s*\(\s*\)", "SYSDATETIME()", RegexOptions.IgnoreCase);
@@ -534,6 +636,8 @@ public class PlPgSqlToTSqlTranslator : IProgrammabilityTranslator
         sql = Regex.Replace(sql, @"\bILIKE\b", "LIKE", RegexOptions.IgnoreCase);
         sql = Regex.Replace(sql, @"\bREPEAT\s*\(", "REPLICATE(", RegexOptions.IgnoreCase);
         sql = Regex.Replace(sql, @"\bSTRPOS\s*\(\s*([^,]+?)\s*,\s*([^)]+?)\s*\)", "CHARINDEX($2, $1)", RegexOptions.IgnoreCase);
+        sql = Regex.Replace(sql, @"\bTRUE\b", "1", RegexOptions.IgnoreCase);
+        sql = Regex.Replace(sql, @"\bFALSE\b", "0", RegexOptions.IgnoreCase);
 
         // 5. Заменяем двойные кавычки "..." -> [PascalCase]
         sql = Regex.Replace(sql, @"""([^""]+)""", m =>
@@ -545,11 +649,10 @@ public class PlPgSqlToTSqlTranslator : IProgrammabilityTranslator
         });
 
         // 6. Заменяем переменные p_param -> @Param и неэкранированные идентификаторы snake_case -> [PascalCase]
-        // Игнорируем строки '...', уже экранированные [Ident] и вызовы функций без схемы (добавляя [dbo].)
         sql = Regex.Replace(sql, @"('[^']*')|(\[[^\]]+\])|\b(p_[a-z0-9_]+)\b|\b([a-z_][a-z0-9_]*)\b(\s*\()?", m =>
         {
             if (m.Groups[1].Success) return m.Groups[1].Value;
-            if (m.Groups[2].Success) return m.Groups[2].Value; // Уже в квадратных скобках [dbo] — не трогаем!
+            if (m.Groups[2].Success) return m.Groups[2].Value;
 
             if (m.Groups[3].Success)
             {
@@ -572,12 +675,36 @@ public class PlPgSqlToTSqlTranslator : IProgrammabilityTranslator
                 ? _mapper.FormatIdentifier(word, options)
                 : word;
 
-            // В MS SQL вызов скалярной пользовательской функции требует префикса [dbo].
-            if (isFuncCall)
+            // Проверяем, не стоит ли перед словом ключевое слово AS (например, AS v(col1, col2))
+            var prefix = sql[..m.Index].TrimEnd();
+            bool isAliasAfterAs = Regex.IsMatch(prefix, @"\bAS$", RegexOptions.IgnoreCase);
+
+            if (isFuncCall && !isAliasAfterAs)
                 return $"[dbo].{formatted}(";
 
-            return formatted;
+            return formatted + (isFuncCall ? "(" : "");
         });
+
+        // 7. Переводим PostgreSQL DELETE FROM tbl alias USING other_tbl other_alias WHERE cond -> DELETE alias FROM tbl alias INNER JOIN other_tbl other_alias ON cond
+        sql = Regex.Replace(sql,
+            @"\bDELETE\s+FROM\s+(\[[^\]]+\]\.\[[^\]]+\])\s+(?:AS\s+)?(\[[^\]]+\])\s+USING\s+(\[[^\]]+\](?:\.\[[^\]]+\])?)\s+(?:AS\s+)?(\[[^\]]+\])\s+WHERE\s+([\s\S]+?)(?=;|$)",
+            "DELETE $2 FROM $1 AS $2 INNER JOIN $3 AS $4 ON $5",
+            RegexOptions.IgnoreCase);
+
+        // 8. Переводим RAISE EXCEPTION 'msg' [USING ...]; -> THROW 50000, N'msg', 1;
+        sql = Regex.Replace(sql,
+            @"\bRAISE\s+EXCEPTION\s+'([^']*)'(?:\s+USING\s+[^;]+)?\s*;",
+            "THROW 50000, N'$1', 1;",
+            RegexOptions.IgnoreCase);
+
+        // 9. Исправляем случайный префикс [Public]. на [dbo].
+        sql = Regex.Replace(sql, @"\[Public\]\.", "[dbo].", RegexOptions.IgnoreCase);
+
+        // 10. Переводим PostgreSQL UPDATE [dbo].[Table] AS [Alias] SET ... WHERE ... -> UPDATE [Alias] SET ... FROM [dbo].[Table] AS [Alias] WHERE ...
+        sql = Regex.Replace(sql,
+            @"\bUPDATE\s+(\[[^\]]+\]\.\[[^\]]+\])\s+AS\s+(\[[^\]]+\])\s+SET\s+([\s\S]+)\s+WHERE\s+([^;]+?)\s*(?=;|$)",
+            "UPDATE $2 SET $3 FROM $1 AS $2 WHERE $4",
+            RegexOptions.IgnoreCase);
 
         return sql;
     }
