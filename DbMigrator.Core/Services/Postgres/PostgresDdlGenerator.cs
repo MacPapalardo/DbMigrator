@@ -71,7 +71,8 @@ public class PostgresDdlGenerator : IDdlGenerator
 
                 if (col.IsComputed && !string.IsNullOrWhiteSpace(col.ComputedDefinition))
                 {
-                    var pgExpr = _exprConverter.TranslateStandaloneExpression(col.ComputedDefinition, options);
+                    var rawExpr = col.ComputedDefinition.Replace("`", "\"");
+                    var pgExpr = _exprConverter.TranslateStandaloneExpression(rawExpr, options);
                     colDef.Append($" GENERATED ALWAYS AS ({pgExpr}) STORED");
                     lines.Add(colDef.ToString());
                     continue;
@@ -84,7 +85,10 @@ public class PostgresDdlGenerator : IDdlGenerator
             var pk = table.Indexes.FirstOrDefault(i => i.IsPrimaryKey);
             if (pk != null && pk.Columns.Count > 0)
             {
-                var pkName = _mapper.FormatIdentifier(pk.IndexName, options);
+                var rawPkName = pk.IndexName.Equals("PRIMARY", StringComparison.OrdinalIgnoreCase)
+                    ? $"pk_{table.TableName}"
+                    : pk.IndexName;
+                var pkName = _mapper.FormatIdentifier(rawPkName, options);
                 var pkCols = string.Join(", ", pk.Columns.Select(c => _mapper.FormatIdentifier(c, options)));
                 lines.Add($"    CONSTRAINT {pkName} PRIMARY KEY ({pkCols})");
             }
@@ -104,7 +108,7 @@ public class PostgresDdlGenerator : IDdlGenerator
     {
         var sb = new StringBuilder();
         sb.AppendLine("-- ==========================================");
-        sb.AppendLine("-- ФАЗА 2: Индексы и внешние ключи (FK)");
+        sb.AppendLine("-- ФАЗА 2 (PostgreSQL): Индексы и внешние ключи");
         sb.AppendLine("-- ==========================================");
         sb.AppendLine();
 
@@ -113,49 +117,72 @@ public class PostgresDdlGenerator : IDdlGenerator
         // 1. Вторичные индексы
         foreach (var table in tableList)
         {
-            var schemaName = _mapper.FormatSchema(table.SchemaName, options);
-            var tableName = _mapper.FormatIdentifier(table.TableName, options);
-            var fullTableName = $"{schemaName}.{tableName}";
+            var pgSchema = _mapper.FormatSchema(table.SchemaName, options);
+            var pgTable = _mapper.FormatIdentifier(table.TableName, options);
+            var fullTableName = $"{pgSchema}.{pgTable}";
 
             foreach (var idx in table.Indexes.Where(i => !i.IsPrimaryKey))
             {
                 var unique = idx.IsUnique ? "UNIQUE " : "";
-                // Добавляем имя таблицы к имени индекса, т.к. в PG имена индексов уникальны в пределах всей схемы
-                var idxName = _mapper.FormatIdentifier($"{table.TableName}_{idx.IndexName}", options);
+                var rawIdxName = options.ConvertIdentifiersToSnakeCase
+                    ? PostgresTypeMapper.ToSnakeCase(idx.IndexName)
+                    : idx.IndexName;
+
+                // Защита от лимита PostgreSQL в 63 байта на имя индекса
+                if (rawIdxName.Length > 60)
+                {
+                    var hash = Math.Abs(rawIdxName.GetHashCode()).ToString("x6")[..6];
+                    rawIdxName = $"{rawIdxName[..53]}_{hash}";
+                }
+
+                var idxName = _mapper.FormatIdentifier(rawIdxName, options);
                 var cols = string.Join(", ", idx.Columns.Select(c => _mapper.FormatIdentifier(c, options)));
 
-                sb.AppendLine($"CREATE {unique}INDEX {idxName} ON {fullTableName} ({cols});");
+                sb.AppendLine($"CREATE {unique}INDEX IF NOT EXISTS {idxName} ON {fullTableName} ({cols});");
             }
         }
 
         sb.AppendLine();
 
-        // 2. Внешние ключи (Foreign Keys)
+        // 2. Внешние ключи
         foreach (var table in tableList)
         {
-            var schemaName = _mapper.FormatSchema(table.SchemaName, options);
-            var tableName = _mapper.FormatIdentifier(table.TableName, options);
-            var fullTableName = $"{schemaName}.{tableName}";
+            var pgSchema = _mapper.FormatSchema(table.SchemaName, options);
+            var pgTable = _mapper.FormatIdentifier(table.TableName, options);
+            var fullTableName = $"{pgSchema}.{pgTable}";
 
-            // Группируем составные внешние ключи по имени ограничения
             var fkGroups = table.ForeignKeys.GroupBy(fk => fk.ConstraintName);
 
             foreach (var group in fkGroups)
             {
                 var first = group.First();
-                var fkName = _mapper.FormatIdentifier(first.ConstraintName, options);
+                var rawFkName = options.ConvertIdentifiersToSnakeCase
+                    ? PostgresTypeMapper.ToSnakeCase(first.ConstraintName)
+                    : first.ConstraintName;
+
+                if (rawFkName.Length > 60)
+                {
+                    var hash = Math.Abs(rawFkName.GetHashCode()).ToString("x6")[..6];
+                    rawFkName = $"{rawFkName[..53]}_{hash}";
+                }
+
+                var fkName = _mapper.FormatIdentifier(rawFkName, options);
                 var srcCols = string.Join(", ", group.Select(g => _mapper.FormatIdentifier(g.ColumnName, options)));
 
                 var refSchema = _mapper.FormatSchema(first.ReferencedSchema, options);
                 var refTable = _mapper.FormatIdentifier(first.ReferencedTable, options);
                 var refCols = string.Join(", ", group.Select(g => _mapper.FormatIdentifier(g.ReferencedColumn, options)));
 
-                var onDelete = MapReferentialAction(first.DeleteAction);
-                var onUpdate = MapReferentialAction(first.UpdateAction);
+                var onDelete = first.DeleteAction.ToUpperInvariant() switch
+                {
+                    "CASCADE" => " ON DELETE CASCADE",
+                    "SET_NULL" => " ON DELETE SET NULL",
+                    "SET_DEFAULT" => " ON DELETE SET DEFAULT",
+                    _ => ""
+                };
 
                 sb.AppendLine($"ALTER TABLE {fullTableName} ADD CONSTRAINT {fkName} " +
-                              $"FOREIGN KEY ({srcCols}) REFERENCES {refSchema}.{refTable} ({refCols})" +
-                              $"{onDelete}{onUpdate};");
+                              $"FOREIGN KEY ({srcCols}) REFERENCES {refSchema}.{refTable} ({refCols}){onDelete};");
             }
         }
 
@@ -177,6 +204,16 @@ public class PostgresDdlGenerator : IDdlGenerator
         {
             return "CURRENT_TIMESTAMP";
         }
+
+        if (clean.Equals("NULL", StringComparison.OrdinalIgnoreCase))
+            return null;
+
+        if (clean.StartsWith("current_timestamp", StringComparison.OrdinalIgnoreCase) ||
+            clean.Equals("now()", StringComparison.OrdinalIgnoreCase))
+            return "CURRENT_TIMESTAMP";
+
+        if (clean.Equals("uuid()", StringComparison.OrdinalIgnoreCase))
+            return "gen_random_uuid()";
 
         if (clean.Equals("newid()", StringComparison.OrdinalIgnoreCase) ||
             clean.Equals("newsequentialid()", StringComparison.OrdinalIgnoreCase))

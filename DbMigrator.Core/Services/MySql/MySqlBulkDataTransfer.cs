@@ -1,8 +1,10 @@
 ﻿using System.Data;
+using System.Data.Common;
 using DbMigrator.Core.Abstractions;
 using DbMigrator.Core.Models;
 using Microsoft.Data.SqlClient;
 using MySqlConnector;
+using Npgsql;
 
 namespace DbMigrator.Core.Services.MySql;
 
@@ -12,13 +14,13 @@ public class MySqlBulkDataTransfer : IDataBulkTransfer
     private readonly MySqlDdlGenerator _ddlHelper = new();
 
     public async Task<long> TransferTableAsync(
-    DatabaseEngineType sourceEngine,
-    string sourceConnectionString,
-    string targetConnectionString,
-    TableMetadata table,
-    MigrationOptions options,
-    Action<long> onBatchProgress,
-    CancellationToken ct = default)
+        DatabaseEngineType sourceEngine,
+        string sourceConnectionString,
+        string targetConnectionString,
+        TableMetadata table,
+        MigrationOptions options,
+        Action<long> onBatchProgress,
+        CancellationToken ct = default)
     {
         var orderedCols = table.Columns
             .Where(c => !c.IsComputed)
@@ -27,8 +29,6 @@ public class MySqlBulkDataTransfer : IDataBulkTransfer
 
         if (orderedCols.Count == 0) return 0;
 
-        var msCols = string.Join(", ", orderedCols.Select(c => $"[{c.Name}]"));
-        var selectSql = $"SELECT {msCols} FROM [{table.SchemaName}].[{table.TableName}]";
         var targetTableFormatted = _ddlHelper.FormatTableName(table, options);
 
         await using var mySqlConn = new MySqlConnection(targetConnectionString);
@@ -39,42 +39,66 @@ public class MySqlBulkDataTransfer : IDataBulkTransfer
             await prepCmd.ExecuteNonQueryAsync(ct);
         }
 
-        // Проверяем, разрешён ли local_infile на сервере (и пробуем включить, если есть права)
         bool canUseBulkCopy = await EnsureLocalInfileEnabledAsync(mySqlConn, ct);
 
-        await using var msConn = new SqlConnection(sourceConnectionString);
-        await msConn.OpenAsync(ct);
+        DbConnection sourceConn;
+        DbDataReader sourceReader;
 
-        await using var msCmd = new SqlCommand(selectSql, msConn) { CommandTimeout = 0 };
-        await using var sqlReader = await msCmd.ExecuteReaderAsync(CommandBehavior.SequentialAccess, ct);
-
-        long totalRows;
-        if (canUseBulkCopy)
+        if (sourceEngine == DatabaseEngineType.PostgreSql)
         {
-            using var adapterReader = new SqlToMySqlDataReader(sqlReader, orderedCols);
-            var bulkCopy = new MySqlBulkCopy(mySqlConn)
-            {
-                DestinationTableName = targetTableFormatted,
-                BulkCopyTimeout = 0,
-                NotifyAfter = 5000
-            };
+            var pgCols = string.Join(", ", orderedCols.Select(c => $"\"{c.Name.Replace("\"", "\"\"")}\""));
+            var selectSql = $"SELECT {pgCols} FROM \"{table.SchemaName}\".\"{table.TableName}\"";
 
-            bulkCopy.MySqlRowsCopied += (_, args) => onBatchProgress(args.RowsCopied);
+            var pgConn = new NpgsqlConnection(sourceConnectionString);
+            await pgConn.OpenAsync(ct);
 
-            for (int i = 0; i != orderedCols.Count; i++)
-            {
-                var targetColName = _mapper.FormatIdentifier(orderedCols[i].Name, options).Trim('`');
-                bulkCopy.ColumnMappings.Add(new MySqlBulkCopyColumnMapping(i, targetColName));
-            }
-
-            var result = await bulkCopy.WriteToServerAsync(adapterReader, ct);
-            totalRows = result.RowsInserted;
-            onBatchProgress(totalRows);
+            var pgCmd = new NpgsqlCommand(selectSql, pgConn) { CommandTimeout = 0 };
+            sourceReader = await pgCmd.ExecuteReaderAsync(CommandBehavior.SequentialAccess, ct);
+            sourceConn = pgConn;
         }
         else
         {
-            // Фолбэк: пакетный Multi-Row INSERT (работает даже при отключенном local_infile)
-            totalRows = await TransferViaBatchInsertAsync(sqlReader, mySqlConn, targetTableFormatted, orderedCols, options, onBatchProgress, ct);
+            var msCols = string.Join(", ", orderedCols.Select(c => $"[{c.Name}]"));
+            var selectSql = $"SELECT {msCols} FROM [{table.SchemaName}].[{table.TableName}]";
+
+            var msConn = new SqlConnection(sourceConnectionString);
+            await msConn.OpenAsync(ct);
+
+            var msCmd = new SqlCommand(selectSql, msConn) { CommandTimeout = 0 };
+            sourceReader = await msCmd.ExecuteReaderAsync(CommandBehavior.SequentialAccess, ct);
+            sourceConn = msConn;
+        }
+
+        long totalRows;
+        await using (sourceConn)
+        await using (sourceReader)
+        {
+            if (canUseBulkCopy)
+            {
+                using var adapterReader = new SourceToMySqlDataReader(sourceReader, orderedCols);
+                var bulkCopy = new MySqlBulkCopy(mySqlConn)
+                {
+                    DestinationTableName = targetTableFormatted,
+                    BulkCopyTimeout = 0,
+                    NotifyAfter = 5000
+                };
+
+                bulkCopy.MySqlRowsCopied += (_, args) => onBatchProgress(args.RowsCopied);
+
+                for (int i = 0; i != orderedCols.Count; i++)
+                {
+                    var targetColName = _mapper.FormatIdentifier(orderedCols[i].Name, options).Trim('`');
+                    bulkCopy.ColumnMappings.Add(new MySqlBulkCopyColumnMapping(i, targetColName));
+                }
+
+                var result = await bulkCopy.WriteToServerAsync(adapterReader, ct);
+                totalRows = result.RowsInserted;
+                onBatchProgress(totalRows);
+            }
+            else
+            {
+                totalRows = await TransferViaBatchInsertAsync(sourceReader, mySqlConn, targetTableFormatted, orderedCols, options, onBatchProgress, ct);
+            }
         }
 
         await using (var restoreCmd = new MySqlCommand("SET SESSION foreign_key_checks = 1; SET SESSION unique_checks = 1;", mySqlConn))
@@ -85,6 +109,36 @@ public class MySqlBulkDataTransfer : IDataBulkTransfer
         return totalRows;
     }
 
+    public async Task SyncIdentityAsync(
+        string targetConnectionString,
+        IReadOnlyList<TableMetadata> tables,
+        MigrationOptions options,
+        CancellationToken ct = default)
+    {
+        await using var mySqlConn = new MySqlConnection(targetConnectionString);
+        await mySqlConn.OpenAsync(ct);
+
+        foreach (var table in tables)
+        {
+            var idCol = table.Columns.FirstOrDefault(c => c.IsIdentity);
+            if (idCol == null) continue;
+
+            var tblName = _ddlHelper.FormatTableName(table, options);
+            var colName = _mapper.FormatIdentifier(idCol.Name, options);
+
+            try
+            {
+                await using var maxCmd = new MySqlCommand($"SELECT COALESCE(MAX({colName}), 0) + 1 FROM {tblName};", mySqlConn);
+                var nextVal = Convert.ToInt64(await maxCmd.ExecuteScalarAsync(ct));
+                if (nextVal != 1)
+                {
+                    await using var alterCmd = new MySqlCommand($"ALTER TABLE {tblName} AUTO_INCREMENT = {nextVal};", mySqlConn);
+                    await alterCmd.ExecuteNonQueryAsync(ct);
+                }
+            }
+            catch { }
+        }
+    }
     private static async Task<bool> EnsureLocalInfileEnabledAsync(MySqlConnection conn, CancellationToken ct)
     {
         try
@@ -104,7 +158,7 @@ public class MySqlBulkDataTransfer : IDataBulkTransfer
     }
 
     private async Task<long> TransferViaBatchInsertAsync(
-        SqlDataReader reader,
+        DbDataReader reader,
         MySqlConnection mySqlConn,
         string targetTableFormatted,
         List<ColumnMetadata> orderedCols,
@@ -113,7 +167,6 @@ public class MySqlBulkDataTransfer : IDataBulkTransfer
         CancellationToken ct)
     {
         var colNames = string.Join(", ", orderedCols.Select(c => _mapper.FormatIdentifier(c.Name, options)));
-        // Ограничиваем размер пакета так, чтобы параметров в одном запросе было <= 10000 (лимит MySQL — 65535)
         int batchSize = Math.Max(1, Math.Min(1000, 10000 / Math.Max(1, orderedCols.Count)));
 
         long totalRows = 0;
@@ -124,22 +177,9 @@ public class MySqlBulkDataTransfer : IDataBulkTransfer
             var row = new object[orderedCols.Count];
             for (int i = 0; i != orderedCols.Count; i++)
             {
-                if (await reader.IsDBNullAsync(i, ct))
-                {
-                    row[i] = DBNull.Value;
-                }
-                else
-                {
-                    var val = reader.GetValue(i);
-                    row[i] = val switch
-                    {
-                        Guid g => g.ToString("D"),
-                        DateTimeOffset dto => dto.UtcDateTime,
-                        bool b => b ? (sbyte)1 : (sbyte)0,
-                        string s => s.Contains('\0') ? s.Replace("\0", string.Empty) : s,
-                        _ => val
-                    };
-                }
+                row[i] = await reader.IsDBNullAsync(i, ct)
+                    ? DBNull.Value
+                    : NormalizeValue(reader.GetValue(i));
             }
 
             batchRows.Add(row);
@@ -193,43 +233,28 @@ public class MySqlBulkDataTransfer : IDataBulkTransfer
         await cmd.ExecuteNonQueryAsync(ct);
     }
 
-    public async Task SyncIdentityAsync(
-        string targetConnectionString,
-        IReadOnlyList<TableMetadata> tables,
-        MigrationOptions options,
-        CancellationToken ct = default)
+    private static object NormalizeValue(object val)
     {
-        await using var mySqlConn = new MySqlConnection(targetConnectionString);
-        await mySqlConn.OpenAsync(ct);
-
-        foreach (var table in tables)
+        return val switch
         {
-            var idCol = table.Columns.FirstOrDefault(c => c.IsIdentity);
-            if (idCol == null) continue;
-
-            var tblName = _ddlHelper.FormatTableName(table, options);
-            var colName = _mapper.FormatIdentifier(idCol.Name, options);
-
-            try
-            {
-                await using var maxCmd = new MySqlCommand($"SELECT COALESCE(MAX({colName}), 0) + 1 FROM {tblName};", mySqlConn);
-                var nextVal = Convert.ToInt64(await maxCmd.ExecuteScalarAsync(ct));
-                if (nextVal != 1)
-                {
-                    await using var alterCmd = new MySqlCommand($"ALTER TABLE {tblName} AUTO_INCREMENT = {nextVal};", mySqlConn);
-                    await alterCmd.ExecuteNonQueryAsync(ct);
-                }
-            }
-            catch { }
-        }
+            Guid g => g.ToString("D"),
+            DateTimeOffset dto => dto.UtcDateTime,
+            DateOnly d => d.ToDateTime(TimeOnly.MinValue),
+            TimeOnly t => t.ToTimeSpan(),
+            bool b => b ? (sbyte)1 : (sbyte)0,
+            Array arr when val is not byte[] => System.Text.Json.JsonSerializer.Serialize(arr),
+            string s => s.Contains('\0') ? s.Replace("\0", string.Empty) : s,
+            _ => val
+        };
     }
-    private sealed class SqlToMySqlDataReader : IDataReader
+
+    private sealed class SourceToMySqlDataReader : IDataReader
     {
-        private readonly SqlDataReader _inner;
+        private readonly DbDataReader _inner;
         private readonly List<ColumnMetadata> _columns;
         public long RowsRead { get; private set; }
 
-        public SqlToMySqlDataReader(SqlDataReader inner, List<ColumnMetadata> columns)
+        public SourceToMySqlDataReader(DbDataReader inner, List<ColumnMetadata> columns)
         {
             _inner = inner;
             _columns = columns;
@@ -242,21 +267,7 @@ public class MySqlBulkDataTransfer : IDataBulkTransfer
             return true;
         }
 
-        public object GetValue(int i)
-        {
-            if (_inner.IsDBNull(i)) return DBNull.Value;
-            var val = _inner.GetValue(i);
-
-            return val switch
-            {
-                Guid g => g.ToString("D"),
-                DateTimeOffset dto => dto.UtcDateTime,
-                bool b => b ? (sbyte)1 : (sbyte)0,
-                string s => s.Contains('\0') ? s.Replace("\0", string.Empty) : s,
-                _ => val
-            };
-        }
-
+        public object GetValue(int i) => _inner.IsDBNull(i) ? DBNull.Value : NormalizeValue(_inner.GetValue(i));
         public int FieldCount => _columns.Count;
         public bool IsDBNull(int i) => _inner.IsDBNull(i);
         public string GetName(int i) => _columns[i].Name;

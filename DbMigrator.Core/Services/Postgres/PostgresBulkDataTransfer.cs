@@ -1,8 +1,11 @@
 ﻿using System.Data;
+using System.Data.Common;
 using DbMigrator.Core.Abstractions;
 using DbMigrator.Core.Models;
 using Microsoft.Data.SqlClient;
+using MySqlConnector;
 using Npgsql;
+using NpgsqlTypes;
 
 namespace DbMigrator.Core.Services.Postgres;
 
@@ -11,13 +14,13 @@ public class PostgresBulkDataTransfer : IDataBulkTransfer
     private readonly PostgresTypeMapper _mapper = new();
 
     public async Task<long> TransferTableAsync(
-    DatabaseEngineType sourceEngine,
-    string sourceConnectionString,
-    string targetConnectionString,
-    TableMetadata table,
-    MigrationOptions options,
-    Action<long> onBatchProgress,
-    CancellationToken ct = default)
+        DatabaseEngineType sourceEngine,
+        string sourceConnectionString,
+        string targetConnectionString,
+        TableMetadata table,
+        MigrationOptions options,
+        Action<long> onBatchProgress,
+        CancellationToken ct = default)
     {
         var orderedCols = table.Columns
             .Where(c => !c.IsComputed)
@@ -26,9 +29,6 @@ public class PostgresBulkDataTransfer : IDataBulkTransfer
 
         if (orderedCols.Count == 0) return 0;
 
-        var msColNames = string.Join(", ", orderedCols.Select(c => $"[{c.Name}]"));
-        var selectSql = $"SELECT {msColNames} FROM [{table.SchemaName}].[{table.TableName}]";
-
         var pgSchema = _mapper.FormatSchema(table.SchemaName, options);
         var pgTable = _mapper.FormatIdentifier(table.TableName, options);
         var pgCols = string.Join(", ", orderedCols.Select(c => _mapper.FormatIdentifier(c.Name, options)));
@@ -36,43 +36,70 @@ public class PostgresBulkDataTransfer : IDataBulkTransfer
 
         var mappedColumns = orderedCols.Select(c => _mapper.MapColumn(c)).ToList();
 
-        await using var msConn = new SqlConnection(sourceConnectionString);
-        await msConn.OpenAsync(ct);
+        DbConnection sourceConn;
+        DbDataReader reader;
 
-        await using var msCmd = new SqlCommand(selectSql, msConn) { CommandTimeout = 0 };
-        await using var reader = await msCmd.ExecuteReaderAsync(CommandBehavior.SequentialAccess, ct);
-
-        await using var pgConn = new NpgsqlConnection(targetConnectionString);
-        await pgConn.OpenAsync(ct);
-
-        await using var writer = await pgConn.BeginBinaryImportAsync(copyCommand, ct);
-
-        long rowsCopied = 0;
-        while (await reader.ReadAsync(ct))
+        if (sourceEngine == DatabaseEngineType.MySql)
         {
-            await writer.StartRowAsync(ct);
+            var myCols = string.Join(", ", orderedCols.Select(c => $"`{c.Name.Replace("`", "``")}`"));
+            var selectSql = $"SELECT {myCols} FROM `{table.TableName.Replace("`", "``")}`";
 
-            for (int i = 0; i != orderedCols.Count; i++)
-            {
-                if (await reader.IsDBNullAsync(i, ct))
-                {
-                    await writer.WriteNullAsync(ct);
-                    continue;
-                }
+            var myConn = new MySqlConnection(sourceConnectionString);
+            await myConn.OpenAsync(ct);
 
-                var rawValue = reader.GetValue(i);
-                var convertedValue = NormalizeValueForPostgres(rawValue);
-                await writer.WriteAsync(convertedValue, mappedColumns[i].NpgsqlType, ct);
-            }
+            var myCmd = new MySqlCommand(selectSql, myConn) { CommandTimeout = 0 };
+            reader = await myCmd.ExecuteReaderAsync(CommandBehavior.SequentialAccess, ct);
+            sourceConn = myConn;
+        }
+        else
+        {
+            var msColNames = string.Join(", ", orderedCols.Select(c => $"[{c.Name}]"));
+            var selectSql = $"SELECT {msColNames} FROM [{table.SchemaName}].[{table.TableName}]";
 
-            rowsCopied++;
-            if (rowsCopied % 5000 == 0)
-            {
-                onBatchProgress(rowsCopied);
-            }
+            var msConn = new SqlConnection(sourceConnectionString);
+            await msConn.OpenAsync(ct);
+
+            var msCmd = new SqlCommand(selectSql, msConn) { CommandTimeout = 0 };
+            reader = await msCmd.ExecuteReaderAsync(CommandBehavior.SequentialAccess, ct);
+            sourceConn = msConn;
         }
 
-        await writer.CompleteAsync(ct);
+        long rowsCopied = 0;
+        await using (sourceConn)
+        await using (reader)
+        {
+            await using var pgConn = new NpgsqlConnection(targetConnectionString);
+            await pgConn.OpenAsync(ct);
+
+            await using var writer = await pgConn.BeginBinaryImportAsync(copyCommand, ct);
+
+            while (await reader.ReadAsync(ct))
+            {
+                await writer.StartRowAsync(ct);
+
+                for (int i = 0; i != orderedCols.Count; i++)
+                {
+                    if (await reader.IsDBNullAsync(i, ct))
+                    {
+                        await writer.WriteNullAsync(ct);
+                        continue;
+                    }
+
+                    var rawValue = reader.GetValue(i);
+                    var convertedValue = NormalizeValueForPostgres(rawValue, mappedColumns[i].NpgsqlType);
+                    await writer.WriteAsync(convertedValue, mappedColumns[i].NpgsqlType, ct);
+                }
+
+                rowsCopied++;
+                if (rowsCopied % 5000 == 0)
+                {
+                    onBatchProgress(rowsCopied);
+                }
+            }
+
+            await writer.CompleteAsync(ct);
+        }
+
         onBatchProgress(rowsCopied);
         return rowsCopied;
     }
@@ -115,13 +142,15 @@ public class PostgresBulkDataTransfer : IDataBulkTransfer
         }
     }
 
-    private static object NormalizeValueForPostgres(object value)
+    private static object NormalizeValueForPostgres(object value, NpgsqlDbType targetType)
     {
         return value switch
         {
             DateTime dt => DateTime.SpecifyKind(dt, DateTimeKind.Unspecified),
             DateTimeOffset dto => dto.ToUniversalTime(),
-            byte b => (short)b,
+            byte b => targetType == NpgsqlDbType.Boolean ? b != 0 : (short)b,
+            sbyte sb => targetType == NpgsqlDbType.Boolean ? sb != 0 : (short)sb,
+            string s when targetType == NpgsqlDbType.Uuid && Guid.TryParse(s, out var parsedGuid) => parsedGuid,
             string s => s.Contains('\0') ? s.Replace("\0", string.Empty) : s,
             _ => value
         };

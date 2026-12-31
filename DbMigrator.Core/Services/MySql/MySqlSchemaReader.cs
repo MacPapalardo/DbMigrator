@@ -135,16 +135,24 @@ public class MySqlSchemaReader : ISchemaReader
         await using var reader = await cmd.ExecuteReaderAsync(ct);
         while (await reader.ReadAsync(ct))
         {
-            var idxName = reader.GetString(0);
-            if (!map.TryGetValue(idxName, out var idx))
+            var rawIdxName = reader.GetString(0);
+            bool isPk = rawIdxName.Equals("PRIMARY", StringComparison.OrdinalIgnoreCase);
+
+            var uniqueIdxName = isPk
+                ? $"pk_{tableName}"
+                : (rawIdxName.StartsWith($"{tableName}_", StringComparison.OrdinalIgnoreCase)
+                    ? rawIdxName
+                    : $"{tableName}_{rawIdxName}");
+
+            if (!map.TryGetValue(uniqueIdxName, out var idx))
             {
                 idx = new IndexMetadata
                 {
-                    IndexName = idxName,
+                    IndexName = uniqueIdxName,
                     IsUnique = reader.GetBoolean(1),
-                    IsPrimaryKey = idxName.Equals("PRIMARY", StringComparison.OrdinalIgnoreCase)
+                    IsPrimaryKey = isPk
                 };
-                map[idxName] = idx;
+                map[uniqueIdxName] = idx;
             }
             idx.Columns.Add(reader.GetString(2));
         }

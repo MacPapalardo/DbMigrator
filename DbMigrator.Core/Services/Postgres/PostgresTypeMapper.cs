@@ -14,44 +14,31 @@ public class PostgresTypeMapper
 
         return type switch
         {
-            // Целые числа
-            "bit" => new("boolean", NpgsqlDbType.Boolean),
-            "tinyint" => new("smallint", NpgsqlDbType.Smallint), // В MS SQL tinyint (0..255), в PG нет unsigned, берем smallint
-            "smallint" => new("smallint", NpgsqlDbType.Smallint),
-            "int" => new("integer", NpgsqlDbType.Integer),
-            "bigint" => new("bigint", NpgsqlDbType.Bigint),
-
-            // Дробные и денежные
-            "decimal" or "numeric" => new($"numeric({col.Precision},{col.Scale})", NpgsqlDbType.Numeric),
-            "money" => new("numeric(19,4)", NpgsqlDbType.Numeric),
-            "smallmoney" => new("numeric(10,4)", NpgsqlDbType.Numeric),
-            "float" => new("double precision", NpgsqlDbType.Double),
-            "real" => new("real", NpgsqlDbType.Real),
-
-            // Строки
+            "bit" or "boolean" or "bool" => new MappedColumnInfo("boolean", NpgsqlDbType.Boolean),
+            "tinyint" or "smallint" or "year" => new MappedColumnInfo("smallint", NpgsqlDbType.Smallint),
+            "int" or "integer" or "mediumint" => new MappedColumnInfo("integer", NpgsqlDbType.Integer),
+            "bigint" => new MappedColumnInfo("bigint", NpgsqlDbType.Bigint),
+            "decimal" or "numeric" => col.Precision > 0
+                ? new MappedColumnInfo($"numeric({col.Precision},{col.Scale})", NpgsqlDbType.Numeric)
+                : new MappedColumnInfo("numeric", NpgsqlDbType.Numeric),
+            "money" or "smallmoney" => new MappedColumnInfo("numeric(19,4)", NpgsqlDbType.Numeric),
+            "float" or "double" => new MappedColumnInfo("double precision", NpgsqlDbType.Double),
+            "real" => new MappedColumnInfo("real", NpgsqlDbType.Real),
             "char" or "nchar" => col.MaxLength > 0
-                ? new($"char({col.MaxLength})", NpgsqlDbType.Char)
-                : new("text", NpgsqlDbType.Text),
-
+                ? new MappedColumnInfo($"char({col.MaxLength})", NpgsqlDbType.Char)
+                : new MappedColumnInfo("char(1)", NpgsqlDbType.Char),
             "varchar" or "nvarchar" => col.MaxLength > 0
-                ? new($"varchar({col.MaxLength})", NpgsqlDbType.Varchar)
-                : new("text", NpgsqlDbType.Text), // max_length == -1 (MAX)
-
-            "text" or "ntext" => new("text", NpgsqlDbType.Text),
-            "xml" => new("xml", NpgsqlDbType.Xml),
-
-            // Дата и время
-            "date" => new("date", NpgsqlDbType.Date),
-            "time" => new("time", NpgsqlDbType.Time),
-            "datetime" or "smalldatetime" or "datetime2" => new("timestamp", NpgsqlDbType.Timestamp),
-            "datetimeoffset" => new("timestamptz", NpgsqlDbType.TimestampTz),
-
-            // Бинарные и прочие
-            "binary" or "varbinary" or "image" or "rowversion" or "timestamp" => new("bytea", NpgsqlDbType.Bytea),
-            "uniqueidentifier" => new("uuid", NpgsqlDbType.Uuid),
-
-            // Fallback для редких типов (hierarchyid, geography и т.д.)
-            _ => new("text", NpgsqlDbType.Text)
+                ? new MappedColumnInfo($"varchar({col.MaxLength})", NpgsqlDbType.Varchar)
+                : new MappedColumnInfo("text", NpgsqlDbType.Text),
+            "text" or "ntext" or "tinytext" or "mediumtext" or "longtext" or "enum" or "set" => new MappedColumnInfo("text", NpgsqlDbType.Text),
+            "date" => new MappedColumnInfo("date", NpgsqlDbType.Date),
+            "time" => new MappedColumnInfo("time", NpgsqlDbType.Time),
+            "datetime" or "datetime2" or "smalldatetime" or "timestamp" => new MappedColumnInfo("timestamp without time zone", NpgsqlDbType.Timestamp),
+            "datetimeoffset" => new MappedColumnInfo("timestamp with time zone", NpgsqlDbType.TimestampTz),
+            "binary" or "varbinary" or "image" or "tinyblob" or "blob" or "mediumblob" or "longblob" => new MappedColumnInfo("bytea", NpgsqlDbType.Bytea),
+            "uniqueidentifier" => new MappedColumnInfo("uuid", NpgsqlDbType.Uuid),
+            "xml" => new MappedColumnInfo("xml", NpgsqlDbType.Xml),
+            _ => new MappedColumnInfo("text", NpgsqlDbType.Text)
         };
     }
 

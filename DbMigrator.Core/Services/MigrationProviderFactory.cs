@@ -19,7 +19,9 @@ public static class MigrationProviderFactory
         return (source == DatabaseEngineType.MsSql && target == DatabaseEngineType.PostgreSql) ||
                (source == DatabaseEngineType.PostgreSql && target == DatabaseEngineType.MsSql) ||
                (source == DatabaseEngineType.MsSql && target == DatabaseEngineType.MySql) ||
-               (source == DatabaseEngineType.MySql && target == DatabaseEngineType.MsSql);
+               (source == DatabaseEngineType.MySql && target == DatabaseEngineType.MsSql) || 
+               (source == DatabaseEngineType.PostgreSql && target == DatabaseEngineType.MySql) ||
+               (source == DatabaseEngineType.MySql && target == DatabaseEngineType.PostgreSql);
     }
 
     public static ISchemaReader CreateSchemaReader(DatabaseEngineType engine) => engine switch
@@ -51,6 +53,12 @@ public static class MigrationProviderFactory
 
         if (source == DatabaseEngineType.MySql && target == DatabaseEngineType.MsSql)
             return new MySqlToTSqlTranslator();
+
+        if (source == DatabaseEngineType.PostgreSql && target == DatabaseEngineType.MySql)
+            return new PlPgSqlToMySqlTranslator();
+
+        if (source == DatabaseEngineType.MySql && target == DatabaseEngineType.PostgreSql)
+            return new MySqlToPostgresTranslator();
 
         throw new NotSupportedException($"Трансляция объектов {source} -> {target} не поддерживается.");
     }

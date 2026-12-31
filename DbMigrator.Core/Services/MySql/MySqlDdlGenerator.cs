@@ -12,7 +12,10 @@ public class MySqlDdlGenerator : IDdlGenerator
 
     public string FormatTableName(TableMetadata table, MigrationOptions options, HashSet<string>? usedNames = null)
     {
-        var rawName = table.SchemaName.Equals("dbo", StringComparison.OrdinalIgnoreCase)
+        bool isDefaultSchema = table.SchemaName.Equals("dbo", StringComparison.OrdinalIgnoreCase) ||
+                               table.SchemaName.Equals("public", StringComparison.OrdinalIgnoreCase);
+
+        var rawName = isDefaultSchema
             ? table.TableName
             : $"{table.SchemaName}_{table.TableName}";
 
@@ -51,7 +54,6 @@ public class MySqlDdlGenerator : IDdlGenerator
                 sb.AppendLine($"DROP TABLE IF EXISTS {fullTableName};");
             }
 
-            // Собираем все колонки, участвующие в PK, индексах или FK (чтобы не назначить им LONGTEXT)
             var indexedCols = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             foreach (var idx in table.Indexes)
                 foreach (var c in idx.Columns) indexedCols.Add(c);
@@ -103,7 +105,6 @@ public class MySqlDdlGenerator : IDdlGenerator
             }
             else if (autoIncCol != null)
             {
-                // В MySQL AUTO_INCREMENT колонка обязательно должна быть ключом
                 var aiColName = _mapper.FormatIdentifier(autoIncCol.Name, options);
                 lines.Add($"    KEY `ix_auto_{autoIncCol.Name}` ({aiColName})");
             }
@@ -120,7 +121,6 @@ public class MySqlDdlGenerator : IDdlGenerator
 
         return sb.ToString();
     }
-
     public string GeneratePostDataScript(IEnumerable<TableMetadata> tables, MigrationOptions options)
     {
         var sb = new StringBuilder();
@@ -143,7 +143,6 @@ public class MySqlDdlGenerator : IDdlGenerator
             foreach (var idx in table.Indexes.Where(i => !i.IsPrimaryKey))
             {
                 var unique = idx.IsUnique ? "UNIQUE " : "";
-                // В MySQL имена индексов должны быть уникальны в пределах таблицы (добавляем имя таблицы во избежание дублей)
                 var idxName = _mapper.FormatIdentifier($"{table.TableName}_{idx.IndexName}", options);
                 var cols = string.Join(", ", idx.Columns.Select(c => _mapper.FormatIdentifier(c, options)));
 
@@ -166,10 +165,13 @@ public class MySqlDdlGenerator : IDdlGenerator
                 var srcCols = string.Join(", ", group.Select(g => _mapper.FormatIdentifier(g.ColumnName, options)));
 
                 var refKey = $"{first.ReferencedSchema}.{first.ReferencedTable}";
+                bool isRefDefaultSchema = first.ReferencedSchema.Equals("dbo", StringComparison.OrdinalIgnoreCase) ||
+                                          first.ReferencedSchema.Equals("public", StringComparison.OrdinalIgnoreCase);
+
                 var refTableFormatted = tableLookup.TryGetValue(refKey, out var refTblMeta)
                     ? FormatTableName(refTblMeta, options)
                     : _mapper.FormatIdentifier(
-                        first.ReferencedSchema.Equals("dbo", StringComparison.OrdinalIgnoreCase)
+                        isRefDefaultSchema
                             ? first.ReferencedTable
                             : $"{first.ReferencedSchema}_{first.ReferencedTable}",
                         options);
@@ -191,31 +193,48 @@ public class MySqlDdlGenerator : IDdlGenerator
         return sb.ToString();
     }
 
-    private string TranslateComputedForMySql(string tsqlExpr, MigrationOptions options)
+    private string TranslateComputedForMySql(string expr, MigrationOptions options)
     {
-        // Используем транслятор выражений и меняем двойные кавычки "..." на обратные `...`
-        var pgStyle = _exprHelper.TranslateStandaloneExpression(tsqlExpr, options);
+        // Убираем приведения типов Postgres (::numeric, ::character varying, ::text и т.д.)
+        var clean = System.Text.RegularExpressions.Regex.Replace(
+            expr,
+            @"::[a-zA-Z0-9_]+(?:\s+varying)?(?:\s*\([^)]*\))?",
+            "",
+            System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+
+        var pgStyle = _exprHelper.TranslateStandaloneExpression(clean, options);
         return pgStyle.Replace("\"", "`");
     }
 
     private static string? ConvertDefaultExpression(string sqlDefault, string mySqlType)
     {
-        var clean = sqlDefault.Trim();
+        var clean = System.Text.RegularExpressions.Regex.Replace(
+            sqlDefault.Trim(),
+            @"::[a-zA-Z0-9_]+(?:\s+varying)?(?:\s*\([^)]*\))?",
+            "",
+            System.Text.RegularExpressions.RegexOptions.IgnoreCase).Trim();
+
         while (clean.StartsWith('(') && clean.EndsWith(')'))
         {
             clean = clean[1..^1].Trim();
         }
 
+        if (clean.Equals("NULL", StringComparison.OrdinalIgnoreCase))
+            return null;
+
         if (clean.Equals("getdate()", StringComparison.OrdinalIgnoreCase) ||
             clean.Equals("sysdatetime()", StringComparison.OrdinalIgnoreCase) ||
             clean.Equals("getutcdate()", StringComparison.OrdinalIgnoreCase) ||
-            clean.Equals("sysutcdatetime()", StringComparison.OrdinalIgnoreCase))
+            clean.Equals("sysutcdatetime()", StringComparison.OrdinalIgnoreCase) ||
+            clean.Equals("now()", StringComparison.OrdinalIgnoreCase) ||
+            clean.Equals("current_timestamp", StringComparison.OrdinalIgnoreCase))
         {
             return mySqlType.StartsWith("DATETIME") ? "CURRENT_TIMESTAMP(3)" : "CURRENT_TIMESTAMP";
         }
 
         if (clean.Equals("newid()", StringComparison.OrdinalIgnoreCase) ||
-            clean.Equals("newsequentialid()", StringComparison.OrdinalIgnoreCase))
+            clean.Equals("newsequentialid()", StringComparison.OrdinalIgnoreCase) ||
+            clean.Equals("gen_random_uuid()", StringComparison.OrdinalIgnoreCase))
         {
             return "(UUID())";
         }

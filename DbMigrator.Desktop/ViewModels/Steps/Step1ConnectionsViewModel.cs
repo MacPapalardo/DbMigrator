@@ -305,29 +305,54 @@ public partial class Step1ConnectionsViewModel : ViewModelBase
     [RelayCommand]
     private void SwapConnections()
     {
-        // Меняем местами все параметры источника и приемника
-        (SelectedSourceEngine, SelectedTargetEngine) = (SelectedTargetEngine, SelectedSourceEngine);
-        (SrcHost, DstHost) = (DstHost, SrcHost);
-        (SrcPort, DstPort) = (DstPort, SrcPort);
-        (SrcDatabase, DstDatabase) = (DstDatabase, SrcDatabase);
-        (SrcServiceName, DstServiceName) = (DstServiceName, SrcServiceName);
-        (SrcUsername, DstUsername) = (DstUsername, SrcUsername);
-        (SrcPassword, DstPassword) = (DstPassword, SrcPassword);
-        (SrcWindowsAuth, DstWindowsAuth) = (DstWindowsAuth, SrcWindowsAuth);
-        (SrcUseRawString, DstUseRawString) = (DstUseRawString, SrcUseRawString);
-        (SrcRawConnectionString, DstRawConnectionString) = (DstRawConnectionString, SrcRawConnectionString);
+        var tmpEngine = SelectedSourceEngine;
+        var tmpHost = SrcHost;
+        var tmpPort = SrcPort;
+        var tmpDb = SrcDatabase;
+        var tmpService = SrcServiceName;
+        var tmpUser = SrcUsername;
+        var tmpPass = SrcPassword;
+        var tmpWinAuth = SrcWindowsAuth;
+        var tmpUseRaw = SrcUseRawString;
+        var tmpRawStr = SrcRawConnectionString;
 
-        if (SrcUseRawString)
-        {
-            SyncToSession(includeRaw: false);
-            SrcRawConnectionString = _main.Session.SourceConnection.BuildConnectionString();
-        }
-        if (DstUseRawString)
-        {
-            SyncToSession(includeRaw: false);
-            DstRawConnectionString = _main.Session.TargetConnection.BuildConnectionString();
-        }
+        var dstEngine = SelectedTargetEngine;
+        var dstHost = DstHost;
+        var dstPort = DstPort;
+        var dstDb = DstDatabase;
+        var dstService = DstServiceName;
+        var dstUser = DstUsername;
+        var dstPass = DstPassword;
+        var dstWinAuth = DstWindowsAuth;
+        var dstUseRaw = DstUseRawString;
+        var dstRawStr = DstRawConnectionString;
 
+        // 1. Сначала меняем типы СУБД (они могут сбросить порты/логины)
+        SelectedSourceEngine = dstEngine;
+        SelectedTargetEngine = tmpEngine;
+
+        // 2. Поверх возвращаем точные значения всех полей
+        SrcHost = dstHost;
+        SrcPort = dstPort;
+        SrcDatabase = dstDb;
+        SrcServiceName = dstService;
+        SrcUsername = dstUser;
+        SrcPassword = dstPass;
+        SrcWindowsAuth = dstWinAuth;
+        SrcUseRawString = dstUseRaw;
+        SrcRawConnectionString = dstRawStr;
+
+        DstHost = tmpHost;
+        DstPort = tmpPort;
+        DstDatabase = tmpDb;
+        DstServiceName = tmpService;
+        DstUsername = tmpUser;
+        DstPassword = tmpPass;
+        DstWindowsAuth = tmpWinAuth;
+        DstUseRawString = tmpUseRaw;
+        DstRawConnectionString = tmpRawStr;
+
+        _main.DirectionHeader = $"{SelectedSourceEngine}  ➔  {SelectedTargetEngine}";
         _main.StatusMessage = "Параметры источника и приёмника поменялись местами.";
     }
 }
