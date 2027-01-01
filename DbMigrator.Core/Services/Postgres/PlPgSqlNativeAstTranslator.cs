@@ -675,8 +675,14 @@ public static class PlPgSqlNativeAstTranslator
                 sql = Regex.Replace(sql, @"\(?\s*CURRENT_TIMESTAMP\s+AT\s+TIME\s+ZONE\s+'UTC'\s*\)?", "SYSUTCDATETIME()", RegexOptions.IgnoreCase);
                 sql = Regex.Replace(sql, @"\btimezone\s*\(\s*'UTC'\s*,\s*CURRENT_TIMESTAMP\s*\)", "SYSUTCDATETIME()", RegexOptions.IgnoreCase);
                 sql = Regex.Replace(sql, @"\bCURRENT_TIMESTAMP\b", "SYSDATETIME()", RegexOptions.IgnoreCase);
-                sql = Regex.Replace(sql, @"\bCURRENT_DATE\s*-\s*INTERVAL\s*'(\d+)\s+(year|month|day|hour|minute|second)s?'", "DATEADD($2, -$1, CAST(SYSDATETIME() AS DATE))", RegexOptions.IgnoreCase);
                 sql = Regex.Replace(sql, @"\bCURRENT_DATE\b", "CAST(SYSDATETIME() AS DATE)", RegexOptions.IgnoreCase);
+
+                // Универсальный перевод любых интервалов: SYSDATETIME() - INTERVAL '1 year' / col + INTERVAL '14 days' -> DATEADD(...)
+                sql = Regex.Replace(sql,
+                    @"([a-zA-Z0-9_\]\)\(]+)\s*([+-])\s*INTERVAL\s*'(\d+)\s+(year|month|day|hour|minute|second)s?'",
+                    m => $"DATEADD({m.Groups[4].Value}, {(m.Groups[2].Value == "-" ? "-" : "")}{m.Groups[3].Value}, {m.Groups[1].Value})",
+                    RegexOptions.IgnoreCase);
+
                 sql = Regex.Replace(sql, @"\bCOALESCE\s*\(", "ISNULL(", RegexOptions.IgnoreCase);
                 sql = Regex.Replace(sql, @"\bLENGTH\s*\(", "LEN(", RegexOptions.IgnoreCase);
                 sql = Regex.Replace(sql, @"""?\bSQLERRM\b""?", "ERROR_MESSAGE()", RegexOptions.IgnoreCase);
@@ -686,7 +692,7 @@ public static class PlPgSqlNativeAstTranslator
                 sql = Regex.Replace(sql, @"\bNEW\.", "inserted.", RegexOptions.IgnoreCase);
                 sql = Regex.Replace(sql, @"\bOLD\.", "deleted.", RegexOptions.IgnoreCase);
 
-                // 1. PostgreSQL UPSERT: INSERT INTO tbl (cols) VALUES (vals) ON CONFLICT (keys) DO UPDATE SET ... [WHERE ...] [RETURNING ...] -> MERGE
+                // 1. PostgreSQL UPSERT -> MERGE
                 sql = Regex.Replace(sql,
                     @"\bINSERT\s+INTO\s+((?:\[[^\]]+\]|[a-zA-Z0-9_]+)(?:\.(?:\[[^\]]+\]|[a-zA-Z0-9_]+))?)\s*\(([^)]+)\)\s*VALUES\s*\(([\s\S]+?)\)\s*ON\s+CONFLICT\s*\(([^)]+)\)\s*DO\s+UPDATE\s+SET\s+([\s\S]+?)(?:\s+WHERE\s+([\s\S]+?))?(?:\s+RETURNING\s+([\s\S]+?))?(?=;|$)",
                     m =>
@@ -700,8 +706,6 @@ public static class PlPgSqlNativeAstTranslator
                         var returningClause = m.Groups[7].Success ? m.Groups[7].Value.Trim() : null;
 
                         var onCond = string.Join(" AND ", conflictKeys.Select(k => $"target.{k} = source.{k}"));
-
-                        // Заменяем EXCLUDED.col -> source.col и ссылки на целевую таблицу -> target.col
                         var rawTblShort = targetTbl.Contains('.') ? targetTbl[(targetTbl.LastIndexOf('.') + 1)..].Trim('[', ']') : targetTbl.Trim('[', ']');
                         var snakeTblShort = PostgresTypeMapper.ToSnakeCase(rawTblShort);
 
@@ -742,7 +746,7 @@ public static class PlPgSqlNativeAstTranslator
                     },
                     RegexOptions.IgnoreCase);
 
-                // 2. PostgreSQL WITH cte AS (DELETE FROM src WHERE cond RETURNING c1, c2) INSERT INTO dst ... -> DELETE FROM src OUTPUT deleted... INTO dst
+                // 2. WITH cte AS (DELETE ... RETURNING) INSERT INTO -> DELETE ... OUTPUT ... INTO
                 sql = Regex.Replace(sql,
                     @"\bWITH\s+[a-zA-Z_]\w*\s+AS\s*\(\s*DELETE\s+FROM\s+((?:\[[^\]]+\]|[a-zA-Z0-9_]+)(?:\.(?:\[[^\]]+\]|[a-zA-Z0-9_]+))?)\s+WHERE\s+([\s\S]+?)\s+RETURNING\s+([\s\S]+?)\)\s*INSERT\s+INTO\s+((?:\[[^\]]+\]|[a-zA-Z0-9_]+)(?:\.(?:\[[^\]]+\]|[a-zA-Z0-9_]+))?)\s*\(([^)]+)\)\s*SELECT\s+([\s\S]+?)\s+FROM\s+[a-zA-Z_]\w*\s*(?=;|$)",
                     m =>
@@ -764,7 +768,7 @@ public static class PlPgSqlNativeAstTranslator
                     },
                     RegexOptions.IgnoreCase);
 
-                // 3. PostgreSQL DELETE FROM tbl [AS] alias USING other [AS] other_alias WHERE cond -> DELETE alias FROM tbl AS alias INNER JOIN other AS other_alias ON cond
+                // 3. DELETE FROM tbl alias USING other other_alias WHERE cond -> DELETE alias FROM tbl AS alias INNER JOIN other AS other_alias ON cond
                 sql = Regex.Replace(sql,
                     @"\bDELETE\s+FROM\s+((?:\[[^\]]+\]|[a-zA-Z0-9_]+)(?:\.(?:\[[^\]]+\]|[a-zA-Z0-9_]+))?)\s+(?:AS\s+)?(\[[^\]]+\]|[a-zA-Z0-9_]+)\s+USING\s+((?:\[[^\]]+\]|[a-zA-Z0-9_]+)(?:\.(?:\[[^\]]+\]|[a-zA-Z0-9_]+))?)\s+(?:AS\s+)?(\[[^\]]+\]|[a-zA-Z0-9_]+)\s+WHERE\s+([\s\S]+?)(?=;|$)",
                     "DELETE $2 FROM $1 AS $2 INNER JOIN $3 AS $4 ON $5",

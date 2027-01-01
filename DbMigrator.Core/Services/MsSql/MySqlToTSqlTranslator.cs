@@ -14,13 +14,14 @@ public class MySqlToTSqlTranslator : IProgrammabilityTranslator
     {
         "SELECT", "FROM", "WHERE", "AND", "OR", "NOT", "IN", "IS", "NULL", "AS", "ON",
         "INNER", "LEFT", "RIGHT", "FULL", "OUTER", "CROSS", "JOIN", "GROUP", "BY",
-        "ORDER", "ASC", "DESC", "HAVING", "DISTINCT", "TOP", "UNION", "ALL", "CASE",
+        "ORDER", "ASC", "DESC", "HAVING", "DISTINCT", "TOP", "PERCENT", "UNION", "ALL", "CASE",
         "WHEN", "THEN", "ELSE", "ELSEIF", "END", "BETWEEN", "LIKE", "EXISTS", "CAST", "ISNULL",
         "LEN", "SYSDATETIME", "SYSUTCDATETIME", "NEWID", "COUNT", "SUM", "AVG", "MIN", "MAX",
         "IIF", "CHARINDEX", "REPLICATE", "SCOPE_IDENTITY", "DECLARE", "SET", "IF",
         "BEGIN", "WHILE", "RETURN", "RETURNS", "INTO", "INSERT", "VALUES", "UPDATE", "DELETE", "DROP",
         "CURSOR", "LOCAL", "FAST_FORWARD", "FOR", "OPEN", "FETCH", "NEXT", "CLOSE", "DEALLOCATE",
-        "TRANSACTION", "COMMIT", "ROLLBACK", "THROW", "TRY", "CATCH", "TRANCOUNT", "FETCH_STATUS"
+        "TRANSACTION", "COMMIT", "ROLLBACK", "THROW", "TRY", "CATCH", "TRANCOUNT", "FETCH_STATUS",
+        "NEW", "OLD", "WITH", "YEAR", "MONTH", "DAY", "DATEPART", "QUARTER", "ROW_NUMBER", "OVER", "PARTITION"
     };
 
     public List<ConvertedProgrammableObject> ConvertBatch(IEnumerable<ProgrammableObject> objects, MigrationOptions options)
@@ -54,6 +55,32 @@ public class MySqlToTSqlTranslator : IProgrammabilityTranslator
     private ConvertedProgrammableObject ConvertSingle(ProgrammableObject obj, MigrationOptions options)
     {
         var type = obj.ObjectType.ToUpperInvariant();
+
+        // Убираем невидимый BOM-символ, если файл сохранён в UTF-8 with BOM
+        var cleanDef = obj.Definition.TrimStart('\uFEFF', '\u200B').Trim();
+        obj = new ProgrammableObject
+        {
+            SchemaName = obj.SchemaName,
+            Name = obj.Name,
+            ObjectType = obj.ObjectType,
+            Definition = cleanDef
+        };
+
+        // Понятная диагностика несовместимых конструкций MySQL -> T-SQL
+        if (type is "PROCEDURE" or "TRIGGER")
+        {
+            var reason = DetectUnsupportedMySqlFeature(cleanDef);
+            if (reason != null)
+            {
+                return new ConvertedProgrammableObject(
+                    obj.Name,
+                    type,
+                    $"/* Требуется ручная адаптация под T-SQL:\n{cleanDef}\n*/",
+                    false,
+                    reason);
+            }
+        }
+
         if (type == "VIEW")
         {
             if (Regex.IsMatch(obj.Definition, @"(?:->>|\bJSON_TABLE\b|\bJSON_EXTRACT\b|\bJSON_UNQUOTE\b)", RegexOptions.IgnoreCase))
@@ -79,6 +106,7 @@ public class MySqlToTSqlTranslator : IProgrammabilityTranslator
                         options,
                         out var astSelect))
                 {
+                    astSelect = Regex.Replace(astSelect, @"\bWITH\s+(?:CASCADED|LOCAL)\s+CHECK\s+OPTION\b", "WITH CHECK OPTION", RegexOptions.IgnoreCase);
                     return new ConvertedProgrammableObject(
                         obj.Name,
                         "VIEW",
@@ -87,12 +115,14 @@ public class MySqlToTSqlTranslator : IProgrammabilityTranslator
                 }
             }
 
+            // Резервный регулярный перевод (с поддержкой любых модификаторов и переносов строк)
             var sql = Regex.Replace(obj.Definition,
-                @"CREATE\s+(?:OR\s+REPLACE\s+)?VIEW\s+`?[^`\s]+`?\s+AS",
+                @"CREATE\s+(?:OR\s+REPLACE\s+)?[\s\S]*?\bVIEW\b\s+(?:\u0060?[^\u0060\s.]+\u0060?\.)?\u0060?[^\u0060\s]+\u0060?\s+AS\b",
                 $"CREATE OR ALTER VIEW [dbo].{msView} AS",
-                RegexOptions.IgnoreCase);
+                RegexOptions.IgnoreCase | RegexOptions.Singleline);
 
             sql = TranslateMySqlExpressions(sql, options);
+            sql = Regex.Replace(sql, @"\bWITH\s+(?:CASCADED|LOCAL)\s+CHECK\s+OPTION\b", "WITH CHECK OPTION", RegexOptions.IgnoreCase);
             sql = Regex.Replace(sql, @"\bSELECT\b([\s\S]*?)\bLIMIT\s+(\d+)\s*;?\s*$", "SELECT TOP ($2)$1", RegexOptions.IgnoreCase);
             sql = sql.Trim().TrimEnd(';');
 
@@ -124,6 +154,7 @@ public class MySqlToTSqlTranslator : IProgrammabilityTranslator
 
             return new ConvertedProgrammableObject(obj.Name, "FUNCTION", sb.ToString(), true);
         }
+
         if (type == "PROCEDURE")
         {
             var m = Regex.Match(obj.Definition,
@@ -180,6 +211,35 @@ public class MySqlToTSqlTranslator : IProgrammabilityTranslator
             body = Regex.Replace(body, @"\bNEW\.", "inserted.", RegexOptions.IgnoreCase);
             body = Regex.Replace(body, @"\bOLD\.", "deleted.", RegexOptions.IgnoreCase);
 
+            // Адаптируем строковые проверки IF inserted.[Col] < 0 -> IF EXISTS (SELECT 1 FROM inserted WHERE [Col] < 0)
+            body = Regex.Replace(body,
+                @"\bIF\s+inserted\.(\[[^\]]+\])\s*([^\r\n]+?)\s*\r?\nBEGIN",
+                "IF EXISTS (SELECT 1 FROM inserted WHERE $1 $2)\nBEGIN",
+                RegexOptions.IgnoreCase);
+
+            // Адаптируем строковый аудит IF deleted.[Col] IS DISTINCT FROM inserted.[Col] BEGIN INSERT INTO tbl (...) VALUES (...); END;
+            body = Regex.Replace(body,
+                @"\bIF\s+deleted\.(\[[^\]]+\])\s+IS\s+DISTINCT\s+FROM\s+inserted\.\1\s*\r?\nBEGIN\s*\r?\n\s*INSERT\s+INTO\s+(\[[^\]]+\])\s*\(([^)]+)\)\s*\r?\n\s*VALUES\s*\(([^;]+)\)\s*;\s*\r?\n\s*END\s*;",
+                match =>
+                {
+                    var diffCol = match.Groups[1].Value;
+                    var histTbl = match.Groups[2].Value;
+                    var histCols = match.Groups[3].Value.Trim();
+                    var valsRaw = match.Groups[4].Value.Trim();
+
+                    var pkMatch = Regex.Match(valsRaw, @"inserted\.(\[[^\]]*Id\])", RegexOptions.IgnoreCase);
+                    var pkCol = pkMatch.Success ? pkMatch.Groups[1].Value : _mapper.FormatIdentifier("id", options);
+
+                    var selectExprs = valsRaw
+                        .Replace("inserted.", "i.", StringComparison.OrdinalIgnoreCase)
+                        .Replace("deleted.", "d.", StringComparison.OrdinalIgnoreCase);
+
+                    return $"INSERT INTO [dbo].{histTbl} ({histCols})\nSELECT {selectExprs}\nFROM inserted AS i\nINNER JOIN deleted AS d ON i.{pkCol} = d.{pkCol}\nWHERE d.{diffCol} IS DISTINCT FROM i.{diffCol};";
+                },
+                RegexOptions.IgnoreCase);
+
+            body = Regex.Replace(body, @"\bBEGIN\s*END\s*;", "BEGIN\n    RETURN;\nEND;", RegexOptions.IgnoreCase);
+
             var sb = new StringBuilder();
             sb.AppendLine($"CREATE OR ALTER TRIGGER [dbo].{msTrg}");
             sb.AppendLine($"ON [dbo].{msTbl}");
@@ -203,7 +263,7 @@ public class MySqlToTSqlTranslator : IProgrammabilityTranslator
             ? new Dictionary<string, string>(initialVars, StringComparer.OrdinalIgnoreCase)
             : new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
 
-        // 1. Временные таблицы
+        // 1. Временные таблицы CREATE/DROP TEMPORARY TABLE
         var tempTables = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         text = Regex.Replace(text,
             @"CREATE\s+TEMPORARY\s+TABLE\s+`?(\w+)`?\s*\(([\s\S]*?)\)\s*;",
@@ -267,7 +327,7 @@ public class MySqlToTSqlTranslator : IProgrammabilityTranslator
             return string.Empty;
         }, RegexOptions.IgnoreCase);
 
-        // 4. Обработчик исключений MySQL -> TRY...CATCH
+        // 4. Обработчик исключений MySQL (DECLARE EXIT HANDLER FOR SQLEXCEPTION) -> TRY...CATCH
         string? catchBlockSql = null;
         text = Regex.Replace(text,
             @"DECLARE\s+(?:EXIT|CONTINUE)\s+HANDLER\s+FOR\s+SQLEXCEPTION\s+BEGIN\s*(?:GET\s+DIAGNOSTICS\s+CONDITION\s+1\s+\w+\s*=\s*MESSAGE_TEXT\s*;)?([\s\S]*?)\bEND\s*;",
@@ -278,13 +338,43 @@ public class MySqlToTSqlTranslator : IProgrammabilityTranslator
             },
             RegexOptions.IgnoreCase);
 
-        // 5. Транзакции и RESIGNAL
+        // 5. Прогоняем одиночные SELECT-запросы внутри процедуры через AST-реврайтер SqlParserCS
+        text = Regex.Replace(text,
+            @"(?m)^(\s*)(SELECT\b[\s\S]*?;)",
+            match =>
+            {
+                var prefixText = text[..match.Index];
+                int lastSemicolon = prefixText.LastIndexOf(';');
+                var currentStatementStart = lastSemicolon >= 0 ? prefixText[(lastSemicolon + 1)..] : prefixText;
+                if (Regex.IsMatch(currentStatementStart, @"\bINSERT\s+INTO\b", RegexOptions.IgnoreCase))
+                    return match.Value;
+
+                var indent = match.Groups[1].Value;
+                var selectStmt = match.Groups[2].Value;
+                if (Regex.IsMatch(selectStmt, @"\bINTO\b", RegexOptions.IgnoreCase))
+                    return match.Value;
+
+                bool usesVars = knownVars.Keys.Any(v => Regex.IsMatch(selectStmt, $@"\b{Regex.Escape(v)}\b", RegexOptions.IgnoreCase));
+                if (!usesVars && SqlAstQueryRewriter.TryRewriteSelectQuery(
+                        selectStmt,
+                        DatabaseEngineType.MySql,
+                        DatabaseEngineType.MsSql,
+                        options,
+                        out var astSelect))
+                {
+                    return $"{indent}{astSelect};";
+                }
+
+                return match.Value;
+            },
+            RegexOptions.IgnoreCase);
+        // 6. Транзакции и повторный выброс исключения: START TRANSACTION, COMMIT, ROLLBACK, RESIGNAL
         text = Regex.Replace(text, @"\bSTART\s+TRANSACTION\s*;", "BEGIN TRANSACTION;", RegexOptions.IgnoreCase);
         text = Regex.Replace(text, @"\bCOMMIT\s*;", "COMMIT TRANSACTION;", RegexOptions.IgnoreCase);
         text = Regex.Replace(text, @"\bROLLBACK\s*;", "ROLLBACK TRANSACTION;", RegexOptions.IgnoreCase);
         text = Regex.Replace(text, @"\bRESIGNAL\s*;", "THROW;", RegexOptions.IgnoreCase);
 
-        // 6. Курсорные циклы MySQL -> WHILE @@FETCH_STATUS = 0
+        // 7. Курсорные циклы MySQL -> WHILE @@FETCH_STATUS = 0
         foreach (var cur in cursors)
         {
             var rawCur = cur.Key;
@@ -304,7 +394,7 @@ public class MySqlToTSqlTranslator : IProgrammabilityTranslator
                 RegexOptions.IgnoreCase);
         }
 
-        // 7. Циклы WHILE и ветвления IF / ELSEIF / ELSE / END IF;
+        // 8. Обычные циклы WHILE и ветвления IF / ELSEIF / ELSE / END IF;
         text = Regex.Replace(text, @"\bWHILE\s+(.+?)\s+DO\b", "WHILE $1\nBEGIN", RegexOptions.IgnoreCase);
         text = Regex.Replace(text, @"\bEND\s+WHILE\s*;", "END;", RegexOptions.IgnoreCase);
 
@@ -331,7 +421,7 @@ public class MySqlToTSqlTranslator : IProgrammabilityTranslator
             return token;
         }, RegexOptions.IgnoreCase);
 
-        // 8. Переводим выражения, переменные и параметры
+        // 9. Переводим выражения, переменные и параметры
         text = TranslateMySqlExpressions(text, options, knownVars);
 
         foreach (var kv in knownVars)
@@ -341,7 +431,6 @@ public class MySqlToTSqlTranslator : IProgrammabilityTranslator
             text = Regex.Replace(text, $@"\b{Regex.Escape(kv.Key)}\b", kv.Value, RegexOptions.IgnoreCase);
         }
 
-        // Убираем скобки вокруг имён курсоров, если они обернулись
         foreach (var msCur in cursors.Values)
         {
             text = text.Replace($"[{msCur}]", msCur, StringComparison.OrdinalIgnoreCase);
@@ -379,11 +468,40 @@ public class MySqlToTSqlTranslator : IProgrammabilityTranslator
         return resultSb.ToString().Trim();
     }
 
-
     private string TranslateMySqlExpressions(string sql, MigrationOptions options, Dictionary<string, string>? knownVars = null)
     {
         sql = Regex.Replace(sql, @"`[^`]+`\.`([^`]+)`", "`$1`");
 
+        // SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'msg'; -> THROW 50000, N'msg', 1;
+        sql = Regex.Replace(sql,
+            @"\bSIGNAL\s+SQLSTATE\s+'[^']*'\s+SET\s+MESSAGE_TEXT\s*=\s*'([^']*)'\s*;",
+            "THROW 50000, N'$1', 1;",
+            RegexOptions.IgnoreCase);
+
+        // Null-safe сравнение MySQL: NOT (a <=> b) -> a IS DISTINCT FROM b, (a <=> b) -> a IS NOT DISTINCT FROM b
+        sql = Regex.Replace(sql,
+            @"\bNOT\s*\(\s*([^()<>=]+?)\s*<=>\s*([^()]+?)\s*\)",
+            "$1 IS DISTINCT FROM $2",
+            RegexOptions.IgnoreCase);
+        sql = Regex.Replace(sql,
+            @"([^\s()<>=]+)\s*<=>\s*([^\s()]+)",
+            "$1 IS NOT DISTINCT FROM $2",
+            RegexOptions.IgnoreCase);
+
+        // DATE_ADD(expr, INTERVAL n unit) / DATE_SUB(expr, INTERVAL n unit) -> DATEADD(unit, +/-n, expr)
+        sql = Regex.Replace(sql,
+            @"\bDATE_(ADD|SUB)\s*\(\s*([^,]+?)\s*,\s*INTERVAL\s+([^\s]+)\s+([a-zA-Z]+)\s*\)",
+            m =>
+            {
+                var isSub = m.Groups[1].Value.Equals("SUB", StringComparison.OrdinalIgnoreCase);
+                var expr = m.Groups[2].Value.Trim();
+                var amt = isSub ? $"-{m.Groups[3].Value.Trim()}" : m.Groups[3].Value.Trim();
+                var unit = m.Groups[4].Value.ToUpperInvariant();
+                return $"DATEADD({unit}, {amt}, {expr})";
+            },
+            RegexOptions.IgnoreCase);
+
+        sql = Regex.Replace(sql, @"\bQUARTER\s*\(\s*([^)]+?)\s*\)", "DATEPART(QUARTER, $1)", RegexOptions.IgnoreCase);
         sql = Regex.Replace(sql, @"\bNOW\s*\(\s*\)", "SYSDATETIME()", RegexOptions.IgnoreCase);
         sql = Regex.Replace(sql, @"\bUTC_TIMESTAMP\s*\(\s*\)", "SYSUTCDATETIME()", RegexOptions.IgnoreCase);
         sql = Regex.Replace(sql, @"\bUUID\s*\(\s*\)", "NEWID()", RegexOptions.IgnoreCase);
@@ -438,7 +556,7 @@ public class MySqlToTSqlTranslator : IProgrammabilityTranslator
 
         sql = Regex.Replace(sql, @"`([^`]+)`", m => _mapper.FormatIdentifier(m.Groups[1].Value, options));
 
-        sql = Regex.Replace(sql, @"('[^']*')|(\[[^\]]+\])|\b([a-zA-Z_][a-zA-Z0-9_]*)\b(\s*\()?", m =>
+        sql = Regex.Replace(sql, @"(N?'[^']*')|(\[[^\]]+\])|\b([a-zA-Z_][a-zA-Z0-9_]*)\b(\s*\()?", m =>
         {
             if (m.Groups[1].Success) return m.Groups[1].Value;
             if (m.Groups[2].Success) return m.Groups[2].Value;
@@ -462,7 +580,7 @@ public class MySqlToTSqlTranslator : IProgrammabilityTranslator
             return (isCall && !isAliasAfterAs) ? $"[dbo].{fmt}(" : (fmt + (isCall ? "(" : ""));
         });
 
-        // 2. Переводим MySQL UPDATE [Tbl] [AS] [Alias] JOIN ... SET ... [WHERE ...] -> UPDATE [Alias] SET ... FROM [dbo].[Tbl] AS [Alias] JOIN ... [WHERE ...]
+        // 2. Переводим MySQL UPDATE [Tbl] [AS] [Alias] JOIN ... SET ... [WHERE ...]
         sql = Regex.Replace(sql,
             @"\bUPDATE\s+(\[[^\]]+\])\s+(?:AS\s+)?(\[[^\]]+\])\s+((?:INNER\s+|LEFT\s+|RIGHT\s+)?JOIN\s+[\s\S]+?)\s+SET\s+([\s\S]+?)(?:\s+WHERE\s+([\s\S]+?))?(?=;|$)",
             m =>
@@ -477,7 +595,7 @@ public class MySqlToTSqlTranslator : IProgrammabilityTranslator
             },
             RegexOptions.IgnoreCase);
 
-        // 3. Переводим GROUP_CONCAT(expr [ORDER BY ord] [SEPARATOR 'sep']) -> STRING_AGG(expr, 'sep') [WITHIN GROUP (ORDER BY ord)]
+        // 3. Переводим GROUP_CONCAT -> STRING_AGG
         sql = Regex.Replace(sql,
             @"\bGROUP_CONCAT\s*\(\s*([\s\S]+?)(?:\s+ORDER\s+BY\s+([\s\S]+?))?(?:\s+SEPARATOR\s+('[^']*'))?\s*\)",
             m =>
@@ -494,6 +612,9 @@ public class MySqlToTSqlTranslator : IProgrammabilityTranslator
             @"\bGROUP\s+BY\s+([^\r\n;]+?)\s+WITH\s+ROLLUP\b",
             "GROUP BY ROLLUP($1)",
             RegexOptions.IgnoreCase);
+
+        // 5. Убираем лишний префикс схемы перед нативными функциями дат T-SQL
+        sql = Regex.Replace(sql, @"\[dbo\]\.\[(YEAR|MONTH|DAY|ROW_NUMBER)\]\s*\(", "$1(", RegexOptions.IgnoreCase);
 
         return sql;
     }
@@ -568,6 +689,36 @@ public class MySqlToTSqlTranslator : IProgrammabilityTranslator
     {
         var name = v.StartsWith("v_", StringComparison.OrdinalIgnoreCase) ? v[2..] : v.TrimStart('@');
         return "@" + (options.ConvertIdentifiersToSnakeCase ? MsSqlTypeMapper.ToPascalCase(name) : name);
+    }
+
+    private static string? DetectUnsupportedMySqlFeature(string sql)
+    {
+        if (Regex.IsMatch(sql, @"\b(?:JSON_TABLE|JSON_TYPE|JSON_EXTRACT|JSON_UNQUOTE)\b", RegexOptions.IgnoreCase))
+            return "Использует специфичные JSON-функции MySQL (JSON_TABLE, JSON_TYPE, JSON_EXTRACT), требующие переписывания на OPENJSON / ISJSON / JSON_VALUE в MS SQL.";
+
+        if (Regex.IsMatch(sql, @"\b(?:PREPARE|DEALLOCATE\s+PREPARE)\b", RegexOptions.IgnoreCase))
+            return "Использует динамический SQL MySQL (PREPARE / EXECUTE ... USING), требующий переписывания на системную процедуру sp_executesql в MS SQL.";
+
+        if (Regex.IsMatch(sql, @"\bSAVEPOINT\b", RegexOptions.IgnoreCase))
+            return "Использует точки сохранения (SAVEPOINT / ROLLBACK TO SAVEPOINT), требующие переписывания на SAVE TRANSACTION в MS SQL.";
+
+        if (Regex.IsMatch(sql, @"\bDECLARE\s+(?:CONTINUE|EXIT)\s+HANDLER\s+FOR\s+\d+", RegexOptions.IgnoreCase))
+            return "Использует обработчик конкретных кодов ошибок MySQL (DECLARE HANDLER FOR <errno>), требующий переписывания на блок TRY...CATCH с проверкой ERROR_NUMBER() в MS SQL.";
+
+        if (Regex.IsMatch(sql, @"\bCREATE\s+(?:TEMPORARY\s+)?TABLE\b[\s\S]+?\bAS\s+SELECT\b", RegexOptions.IgnoreCase))
+            return "Использует создание временной таблицы через CREATE TEMPORARY TABLE ... AS SELECT, требующее переписывания на SELECT ... INTO #TempTable в MS SQL.";
+
+        if (Regex.IsMatch(sql, @"\bINSERT\s+INTO\b[\s\S]+?\bSELECT\b[\s\S]+?\bON\s+DUPLICATE\s+KEY\s+UPDATE\b", RegexOptions.IgnoreCase))
+            return "Использует массовый UPSERT из выборки (INSERT ... SELECT ... ON DUPLICATE KEY UPDATE), требующий переписывания на оператор MERGE INTO ... USING (SELECT ...) в MS SQL.";
+
+        if (Regex.IsMatch(sql, @"\bSELECT\b[\s\S]+?\bINTO\s+@?\u0060?[a-zA-Z_]\w*\u0060?\s+FROM\b", RegexOptions.IgnoreCase))
+            return "Использует синтаксис присваивания SELECT ... INTO @var из MySQL (и/или строковый триггер), требующий переписывания на SELECT @Var = col FROM ... в MS SQL.";
+
+        if (Regex.IsMatch(sql, @"@[a-zA-Z_]\w+", RegexOptions.IgnoreCase) &&
+            Regex.IsMatch(sql, @"\bCREATE\s+TRIGGER\b", RegexOptions.IgnoreCase))
+            return "Использует пользовательские сессионные переменные MySQL (@session_var) внутри триггера, требующие переписывания на SESSION_CONTEXT() в MS SQL.";
+
+        return null;
     }
 
     private static string Indent(string text)

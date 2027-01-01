@@ -115,6 +115,21 @@ public class PlPgSqlToTSqlTranslator : IProgrammabilityTranslator
     {
         var type = obj.ObjectType.ToUpperInvariant();
 
+        var cleanDef = obj.Definition.TrimStart('\uFEFF', '\u200B').Trim();
+        if (type is "PROCEDURE" or "TRIGGER")
+        {
+            var reason = DetectUnsupportedPgFeature(cleanDef);
+            if (reason != null)
+            {
+                return new ConvertedProgrammableObject(
+                    $"{obj.SchemaName}.{obj.Name}",
+                    type,
+                    $"/* Требуется ручная адаптация под T-SQL:\n{cleanDef}\n*/",
+                    false,
+                    reason);
+            }
+        }
+
         if (type == "VIEW")
             return ConvertView(obj, options);
 
@@ -162,15 +177,16 @@ public class PlPgSqlToTSqlTranslator : IProgrammabilityTranslator
                     out var astSelect))
             {
                 astSelect = ReplacePositionalGroupBy(astSelect);
+                astSelect = Regex.Replace(astSelect, @"\bWITH\s+(?:LOCAL|CASCADED)\s+CHECK\s+OPTION\b", "WITH CHECK OPTION", RegexOptions.IgnoreCase);
+                astSelect = Regex.Replace(astSelect, @"\bTOP\s*\(\s*100\s+PERCENT\s*\)", "TOP 100 PERCENT", RegexOptions.IgnoreCase);
 
-                // Если во вьюхе MS SQL есть внешний ORDER BY без TOP -> добавляем TOP (100) PERCENT
                 if (Regex.IsMatch(astSelect, @"\bORDER\s+BY\b", RegexOptions.IgnoreCase) &&
                     !Regex.IsMatch(astSelect, @"\bSELECT\s+TOP\b", RegexOptions.IgnoreCase))
                 {
                     if (Regex.IsMatch(astSelect, @"^\s*WITH\b", RegexOptions.IgnoreCase))
-                        astSelect = Regex.Replace(astSelect, @"(\)\s*SELECT\b)(?!\s+TOP\b)", "$1 TOP (100) PERCENT", RegexOptions.IgnoreCase);
+                        astSelect = Regex.Replace(astSelect, @"(\)\s*SELECT\b)(?!\s+TOP\b)", "$1 TOP 100 PERCENT", RegexOptions.IgnoreCase);
                     else
-                        astSelect = Regex.Replace(astSelect, @"^(\s*SELECT\b)(?!\s+TOP\b)", "$1 TOP (100) PERCENT", RegexOptions.IgnoreCase);
+                        astSelect = Regex.Replace(astSelect, @"^(\s*SELECT\b)(?!\s+TOP\b)", "$1 TOP 100 PERCENT", RegexOptions.IgnoreCase);
                 }
 
                 return new ConvertedProgrammableObject(
@@ -181,13 +197,14 @@ public class PlPgSqlToTSqlTranslator : IProgrammabilityTranslator
             }
         }
 
-        // Резервный регулярный перевод, если запрос не распарсился через AST
+        // Резервный регулярный перевод
         var sql = Regex.Replace(obj.Definition,
             @"CREATE\s+(?:OR\s+REPLACE\s+)?VIEW\s+(?:""?\w+""?\.)?""?\w+""?\s+AS",
             $"CREATE OR ALTER VIEW {msSchema}.{msView} AS",
             RegexOptions.IgnoreCase);
 
         sql = TranslateSqlExpressions(sql, options);
+        sql = Regex.Replace(sql, @"\bWITH\s+(?:LOCAL|CASCADED)\s+CHECK\s+OPTION\b", "WITH CHECK OPTION", RegexOptions.IgnoreCase);
         sql = Regex.Replace(sql, @"\bSELECT\b([\s\S]*?)\bLIMIT\s+(\d+)\s*;?\s*$", "SELECT TOP ($2)$1", RegexOptions.IgnoreCase);
         sql = ReplacePositionalGroupBy(sql);
         sql = sql.Trim().TrimEnd(';');
@@ -199,7 +216,7 @@ public class PlPgSqlToTSqlTranslator : IProgrammabilityTranslator
     {
         var raw = obj.Definition;
         var headerMatch = Regex.Match(raw,
-            @"CREATE\s+(?:OR\s+REPLACE\s+)?FUNCTION\s+(?:""?(\w+)""?\.)?""?(\w+)""?\s*\(([\s\S]*?)\)\s*RETURNS\s+(TABLE\s*\([\s\S]*?\)|[^\r\n]+)",
+            @"CREATE\s+(?:OR\s+REPLACE\s+)?FUNCTION\s+(?:""?(\w+)""?\.)?""?(\w+)""?\s*\(([\s\S]*)\)\s*RETURNS\s+(TABLE\s*\([\s\S]*?\)|[^\r\n]+)",
             RegexOptions.IgnoreCase);
 
         var bodyMatch = Regex.Match(raw, @"AS\s+\$([^$]*)\$([\s\S]*?)\$\1\$", RegexOptions.IgnoreCase);
@@ -282,7 +299,7 @@ public class PlPgSqlToTSqlTranslator : IProgrammabilityTranslator
     {
         var raw = obj.Definition;
         var headerMatch = Regex.Match(raw,
-            @"CREATE\s+(?:OR\s+REPLACE\s+)?PROCEDURE\s+(?:""?(\w+)""?\.)?""?(\w+)""?\s*\(([\s\S]*?)\)",
+            @"CREATE\s+(?:OR\s+REPLACE\s+)?PROCEDURE\s+(?:""?(\w+)""?\.)?""?(\w+)""?\s*\(([\s\S]*)\)\s*(?:LANGUAGE|SECURITY|SET|AS\b)",
             RegexOptions.IgnoreCase);
 
         var bodyMatch = Regex.Match(raw, @"AS\s+\$([^$]*)\$([\s\S]*?)\$\1\$", RegexOptions.IgnoreCase);
@@ -368,6 +385,14 @@ public class PlPgSqlToTSqlTranslator : IProgrammabilityTranslator
                 "Использует динамические мета-переменные/функции PostgreSQL (to_jsonb, TG_OP, TG_ARGV, TG_TABLE_NAME), требующие переписывания на FOR JSON PATH в MS SQL.");
         }
 
+        var fnReason = DetectUnsupportedPgFeature(fnObj.Definition);
+        if (fnReason != null)
+        {
+            return new ConvertedProgrammableObject($"{obj.SchemaName}.{obj.Name}", "TRIGGER",
+                $"/* Требуется ручная адаптация под T-SQL:\n{raw}\n\n{fnObj.Definition}\n*/",
+                false, fnReason);
+        }
+
         var bodyMatch = Regex.Match(fnObj.Definition, @"AS\s+\$([^$]*)\$([\s\S]*?)\$\1\$", RegexOptions.IgnoreCase);
         if (!bodyMatch.Success)
         {
@@ -403,6 +428,7 @@ public class PlPgSqlToTSqlTranslator : IProgrammabilityTranslator
         translatedBody = Regex.Replace(translatedBody, @"\bRETURN\s+NULL\s*;", "", RegexOptions.IgnoreCase);
         translatedBody = Regex.Replace(translatedBody, @"\bTRUE\b", "1", RegexOptions.IgnoreCase);
         translatedBody = Regex.Replace(translatedBody, @"\bFALSE\b", "0", RegexOptions.IgnoreCase);
+        translatedBody = Regex.Replace(translatedBody, @"(?:\[dbo\]\.)?\[?PgTriggerDepth\]?\s*\(\s*\)", "TRIGGER_NESTLEVEL()", RegexOptions.IgnoreCase);
 
         var newAssignments = new List<string>();
         translatedBody = Regex.Replace(translatedBody,
@@ -459,6 +485,8 @@ public class PlPgSqlToTSqlTranslator : IProgrammabilityTranslator
         var eventsList = Regex.Split(cleanEventsRaw, @"\bOR\b", RegexOptions.IgnoreCase)
             .Select(e => e.Trim().ToUpperInvariant())
             .Where(e => e is "INSERT" or "UPDATE" or "DELETE");
+
+        translatedBody = Regex.Replace(translatedBody, @"\bBEGIN\s*END\s*;", "BEGIN\n    RETURN;\nEND;", RegexOptions.IgnoreCase);
 
         var sb = new StringBuilder();
         sb.AppendLine($"CREATE OR ALTER TRIGGER {tblSchema}.{trgName}");
@@ -735,7 +763,7 @@ public class PlPgSqlToTSqlTranslator : IProgrammabilityTranslator
         var result = new List<string>();
         if (string.IsNullOrWhiteSpace(paramsBlock)) return result;
 
-        var parts = Regex.Split(paramsBlock, @",(?![^(]*\))");
+        var parts = SplitTopLevelCommas(paramsBlock);
         foreach (var part in parts)
         {
             var clean = part.Trim();
@@ -811,6 +839,29 @@ public class PlPgSqlToTSqlTranslator : IProgrammabilityTranslator
         : name;
         return $"@{formatted}";
     }
+
+    private static string? DetectUnsupportedPgFeature(string sql)
+    {
+        if (Regex.IsMatch(sql, @"(?:->>|->|@>|\bjsonb_to_recordset\b|\bjsonb_typeof\b|\bjsonb_array_elements\b)", RegexOptions.IgnoreCase))
+            return "Использует специфичные JSONB-функции и операторы PostgreSQL (jsonb_to_recordset, jsonb_typeof, ->>), требующие переписывания на OPENJSON / ISJSON в MS SQL.";
+
+        if (Regex.IsMatch(sql, @"\bCREATE\s+(?:TEMP|TEMPORARY)\s+TABLE\b[\s\S]+?\bAS\s+SELECT\b", RegexOptions.IgnoreCase))
+            return "Использует создание временной таблицы через CREATE TEMP TABLE ... AS SELECT, требующее переписывания на SELECT ... INTO #TempTable в MS SQL.";
+
+        if (Regex.IsMatch(sql, @"\bINSERT\s+INTO\b[\s\S]+?\bSELECT\b[\s\S]+?\bON\s+CONFLICT\b", RegexOptions.IgnoreCase))
+            return "Использует массовый UPSERT из выборки (INSERT ... SELECT ... ON CONFLICT), требующий переписывания на оператор MERGE INTO ... USING (SELECT ...) в MS SQL.";
+
+        if (Regex.IsMatch(sql, @"\bRETURNING\b", RegexOptions.IgnoreCase) &&
+            Regex.IsMatch(sql, @"\bEXCEPTION\s+WHEN\b", RegexOptions.IgnoreCase))
+            return "Использует транзакционную логику PL/pgSQL с RETURNING и блоками EXCEPTION (аналог SAVEPOINT), требующую адаптации под OUTPUT и SAVE TRANSACTION в MS SQL.";
+
+        if (Regex.IsMatch(sql, @"\bSELECT\b[\s\S]+?\bINTO\b[\s\S]+?\bFROM\b", RegexOptions.IgnoreCase) &&
+            Regex.IsMatch(sql, @"\bCREATE\s+(?:OR\s+REPLACE\s+)?FUNCTION\b[\s\S]+?\bRETURNS\s+TRIGGER\b", RegexOptions.IgnoreCase))
+            return "Использует построчную выборку SELECT ... INTO var и генерацию исключений RAISE EXCEPTION в триггере, требующую переписывания под табличные inserted/deleted в MS SQL.";
+
+        return null;
+    }
+
     private static string Indent(string text)
     {
         return string.Join("\n", text.Split('\n').Select(line => "    " + line.TrimEnd()));

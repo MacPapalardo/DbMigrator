@@ -96,6 +96,8 @@ public class TSqlToPostgresTranslator : IProgrammabilityTranslator
         var pgViewName = _typeMapper.FormatIdentifier(viewStmt.SchemaObjectName.BaseIdentifier.Value, options);
 
         var selectBody = rewriter.RenderNode(viewStmt.SelectStatement);
+        selectBody = System.Text.RegularExpressions.Regex.Replace(selectBody, @"\s*\bWITH\s*\(\s*\)", "", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+
         var sql = $"CREATE OR REPLACE VIEW {pgSchema}.{pgViewName} AS\n{selectBody.TrimEnd(';')};";
 
         return new ConvertedProgrammableObject(
@@ -164,16 +166,19 @@ public class TSqlToPostgresTranslator : IProgrammabilityTranslator
             var delAlias = delAliasMatch.Success && !string.IsNullOrEmpty(delAliasMatch.Groups[1].Value)
                 ? delAliasMatch.Groups[1].Value : "deleted";
 
-            // Вырезаем FROM inserted ... JOIN deleted ... ON ... до CROSS JOIN / LEFT JOIN / WHERE / ;
             bodySql = System.Text.RegularExpressions.Regex.Replace(bodySql,
                 @"\bFROM\s+inserted(?:\s+(?:AS\s+)?""?\w+""?)?\s+(?:LEFT\s+(?:OUTER\s+)?|INNER\s+)?JOIN\s+deleted(?:\s+(?:AS\s+)?""?\w+""?)?\s+ON\s+[\s\S]+?(?=\s*(?:\bCROSS\b|\bLEFT\b|\bINNER\b|\bWHERE\b|;|$))",
                 "FROM ",
                 System.Text.RegularExpressions.RegexOptions.IgnoreCase);
 
-            // Если после FROM сразу идёт CROSS JOIN LATERAL -> заменяем "FROM CROSS JOIN LATERAL" на "FROM LATERAL"
             bodySql = System.Text.RegularExpressions.Regex.Replace(bodySql,
                 @"\bFROM\s+CROSS\s+JOIN\s+LATERAL\b",
                 "FROM LATERAL",
+                System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+
+            bodySql = System.Text.RegularExpressions.Regex.Replace(bodySql,
+                @"\bFROM\s*(?=\bWHERE\b|;|$)",
+                "",
                 System.Text.RegularExpressions.RegexOptions.IgnoreCase);
 
             bodySql = System.Text.RegularExpressions.Regex.Replace(bodySql, $@"\b{System.Text.RegularExpressions.Regex.Escape(insAlias)}\.", "NEW.", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
@@ -182,13 +187,30 @@ public class TSqlToPostgresTranslator : IProgrammabilityTranslator
             bodySql = System.Text.RegularExpressions.Regex.Replace(bodySql, @"\bdeleted\.", "OLD.", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
         }
 
-        // 3. Авто-адаптация Soft-Delete триггера: INSTEAD OF DELETE + UPDATE t SET ... FROM tbl t INNER JOIN deleted d ON t.pk = d.pk
-        string returnStatement = "RETURN COALESCE(NEW, OLD);";
+        // 2б. Одиночный INSERT INTO ... SELECT cols FROM inserted (без JOIN)
+        bodySql = System.Text.RegularExpressions.Regex.Replace(bodySql,
+            @"(INSERT\s+INTO\s+""[^""]+""\.""[^""]+""\s*\([^)]+\)\s*SELECT\s+)([\s\S]+?)\s+\bFROM\s+inserted(?:\s+(?:AS\s+)?""?(\w+)""?)?\s*(?=\bWHERE\b|;|$)",
+            m =>
+            {
+                var prefix = m.Groups[1].Value;
+                var selectCols = m.Groups[2].Value;
+                var alias = m.Groups[3].Success ? m.Groups[3].Value : null;
 
-        var softDeleteMatch = System.Text.RegularExpressions.Regex.Match(bodySql,
-            @"UPDATE\s+(?:""?\w+""?)\s+SET\s+([\s\S]+?)\s+FROM\s+(""[^""]+""\.""[^""]+"")\s+(?:AS\s+)?""?(\w+)""?\s+(?:INNER\s+)?JOIN\s+deleted\s+(?:AS\s+)?""?(\w+)""?\s+ON\s+""?\3""?\.(""[^""]+"")\s*=\s*""?\4""?\.(""[^""]+"")\s*;",
+                if (!string.IsNullOrEmpty(alias))
+                    selectCols = System.Text.RegularExpressions.Regex.Replace(selectCols, $@"\b{System.Text.RegularExpressions.Regex.Escape(alias)}\.", "NEW.", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+                else
+                    selectCols = System.Text.RegularExpressions.Regex.Replace(selectCols, @"(?<!\.)(""[^""]+"")", "NEW.$1");
+
+                return $"{prefix}{selectCols}";
+            },
             System.Text.RegularExpressions.RegexOptions.IgnoreCase);
 
+        // 3. Авто-адаптация Soft-Delete триггера: INSTEAD OF DELETE + UPDATE t SET ... FROM tbl t INNER JOIN deleted d ON t.pk = d.pk [WHERE ...]
+        var softDeleteMatch = System.Text.RegularExpressions.Regex.Match(bodySql,
+            @"UPDATE\s+(?:""?\w+""?)\s+SET\s+([\s\S]+?)\s+FROM\s+(""[^""]+""\.""[^""]+"")\s+(?:AS\s+)?""?(\w+)""?\s+(?:INNER\s+)?JOIN\s+deleted\s+(?:AS\s+)?""?(\w+)""?\s+ON\s+""?\3""?\.(""[^""]+"")\s*=\s*""?\4""?\.(""[^""]+"")(?:\s+WHERE\s+([\s\S]+?))?\s*;",
+            System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+
+        string returnStatement = "RETURN COALESCE(NEW, OLD);";
         if (softDeleteMatch.Success)
         {
             var rawSet = softDeleteMatch.Groups[1].Value;
@@ -197,11 +219,20 @@ public class TSqlToPostgresTranslator : IProgrammabilityTranslator
             var delAlias = softDeleteMatch.Groups[4].Value;
             var tblPkCol = softDeleteMatch.Groups[5].Value;
             var delPkCol = softDeleteMatch.Groups[6].Value;
+            var extraWhere = softDeleteMatch.Groups[7].Success ? softDeleteMatch.Groups[7].Value.Trim() : null;
 
             var cleanSet = System.Text.RegularExpressions.Regex.Replace(rawSet, $@"\b{System.Text.RegularExpressions.Regex.Escape(tblAlias)}\.", "", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
             cleanSet = System.Text.RegularExpressions.Regex.Replace(cleanSet, $@"\b{System.Text.RegularExpressions.Regex.Escape(delAlias)}\.", "OLD.", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
 
-            var rewrittenUpdate = $"UPDATE {targetTbl}\nSET\n{Indent(cleanSet.Trim())}\nWHERE {tblPkCol} = OLD.{delPkCol};";
+            var whereClause = $"{tblPkCol} = OLD.{delPkCol}";
+            if (!string.IsNullOrEmpty(extraWhere))
+            {
+                var cleanExtra = System.Text.RegularExpressions.Regex.Replace(extraWhere, $@"\b{System.Text.RegularExpressions.Regex.Escape(tblAlias)}\.", "", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+                cleanExtra = System.Text.RegularExpressions.Regex.Replace(cleanExtra, $@"\b{System.Text.RegularExpressions.Regex.Escape(delAlias)}\.", "OLD.", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+                whereClause += $" AND ({cleanExtra})";
+            }
+
+            var rewrittenUpdate = $"UPDATE {targetTbl}\nSET\n{Indent(cleanSet.Trim())}\nWHERE {whereClause};";
             bodySql = bodySql.Replace(softDeleteMatch.Value, rewrittenUpdate);
 
             if (pgTiming == "INSTEAD OF" && events.Contains("DELETE"))
@@ -210,8 +241,7 @@ public class TSqlToPostgresTranslator : IProgrammabilityTranslator
                 returnStatement = "RETURN NULL;";
             }
         }
-
-        // 4. Авто-адаптация валидации через JOIN inserted (IF EXISTS (SELECT 1 FROM tbl p INNER JOIN inserted i ON ... WHERE ...))
+        // 4. Авто-адаптация валидации через JOIN inserted
         bodySql = System.Text.RegularExpressions.Regex.Replace(bodySql,
             @"\bIF\s+(?:EXISTS\s*)?\(\s*SELECT\s+1\s+FROM\s+(""[^""]+""\.""[^""]+"")\s+(?:AS\s+)?""?(\w+)""?\s+(?:INNER\s+)?JOIN\s+inserted\s+(?:AS\s+)?""?(\w+)""?\s+ON\s+([^\r\n]+?)\s+WHERE\s+([\s\S]+?)\)\s*THEN",
             m =>
@@ -265,13 +295,15 @@ public class TSqlToPostgresTranslator : IProgrammabilityTranslator
         sb.AppendLine($"CREATE TRIGGER {pgTrgName}");
         sb.AppendLine($"    {pgTiming} {pgEvents} ON {pgSchema}.{pgTable}");
         sb.AppendLine($"    FOR EACH ROW EXECUTE FUNCTION {pgSchema}.{pgFuncName}();");
+
         return new ConvertedProgrammableObject(
-        $"{obj.SchemaName}.{obj.Name}",
-        "TRIGGER",
-        sb.ToString(),
-        !analyzer.HasUnsupportedTriggerFeatures,
-        analyzer.HasUnsupportedTriggerFeatures ? analyzer.Reason : null);
+            $"{obj.SchemaName}.{obj.Name}",
+            "TRIGGER",
+            sb.ToString(),
+            !analyzer.HasUnsupportedTriggerFeatures,
+            analyzer.HasUnsupportedTriggerFeatures ? analyzer.Reason : null);
     }
+
 
     private ConvertedProgrammableObject ConvertProcedureAst(ProgrammableObject obj, ProcedureStatementBody procStmt, MigrationOptions options)
     {
@@ -284,10 +316,13 @@ public class TSqlToPostgresTranslator : IProgrammabilityTranslator
         var rewriter = new TSqlAstRewriter(obj.Definition, options, _typeMapper);
 
         var pgParams = new List<string>();
+        bool hasOutParams = false;
         foreach (var param in procStmt.Parameters)
         {
             var pName = rewriter.NormalizeVariableName(param.VariableName.Value);
             var pType = rewriter.MapDataTypeReference(param.DataType);
+            if (param.Modifier == ParameterModifier.Output)
+                hasOutParams = true;
             var dir = param.Modifier == ParameterModifier.Output ? "INOUT " : "";
             var defVal = param.Value != null ? $" DEFAULT {rewriter.RenderNode(param.Value)}" : "";
             pgParams.Add($"{dir}{pName} {pType}{defVal}");
@@ -348,7 +383,9 @@ public class TSqlToPostgresTranslator : IProgrammabilityTranslator
         sb.AppendLine("$$;");
 
         string? warning = null;
-        if (analyzer.HasResultSetSelect && effectiveResultCols.Count == 0)
+        if (createAsFunction && hasOutParams)
+            warning = "Процедура одновременно использует OUT/INOUT параметры и возвращает выборку (ResultSet). PostgreSQL запрещает OUT/INOUT параметры в функциях RETURNS TABLE — перепишите на PROCEDURE с REFCURSOR или уберите OUT-параметры.";
+        else if (analyzer.HasResultSetSelect && effectiveResultCols.Count == 0)
             warning = "Процедура возвращает динамический SELECT (не удалось вывести колонки для RETURNS TABLE).";
         else if (analyzer.HasUnsupportedProcFeatures)
             warning = analyzer.Reason;

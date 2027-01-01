@@ -144,10 +144,34 @@ public static class SqlAstQueryRewriter
         object? offsetVal = offsetObj != null ? GetProp(offsetObj, "Value") ?? offsetObj : null;
         string? offsetExpr = offsetVal != null ? RenderNode(offsetVal, ctx) : null;
 
-        sb.Append(RenderSetExpr(query.Body, ctx, limitExpr));
-
         object? orderByObj = GetProp(query, "OrderBy");
         var orderExprs = GetEnumerable(orderByObj != null ? GetProp(orderByObj, "Expressions") : null).ToList();
+
+        bool isSetOp = query.Body != null && query.Body.GetType().Name.Contains("SetOperation");
+
+        // Если в MS SQL есть ORDER BY без LIMIT/OFFSET и это UNION ALL -> заворачиваем в SELECT TOP 100 PERCENT * FROM (...) AS _u
+        if (ctx.Target == DatabaseEngineType.MsSql && isSetOp && limitExpr == null && offsetExpr == null && orderExprs.Count != 0)
+        {
+            var unionBody = RenderSetExpr(query.Body, ctx, null);
+            var orders = orderExprs.Select(o =>
+            {
+                var expr = GetProp(o, "Expr") ?? GetProp(o, "Expression");
+                var asc = GetProp(o, "Asc") as bool?;
+                var dir = asc == false ? " DESC" : (asc == true ? " ASC" : "");
+                return $"{RenderNode(expr, ctx)}{dir}";
+            });
+            sb.Append($"SELECT TOP 100 PERCENT *\nFROM (\n{unionBody}\n) AS _u\nORDER BY {string.Join(", ", orders)}");
+            return sb.ToString();
+        }
+
+        string? effectiveTop = limitExpr;
+        if (ctx.Target == DatabaseEngineType.MsSql && effectiveTop == null && offsetExpr == null && orderExprs.Count != 0)
+        {
+            effectiveTop = "100 PERCENT";
+        }
+
+        sb.Append(RenderSetExpr(query.Body, ctx, effectiveTop));
+
         if (orderExprs.Count != 0)
         {
             var orders = orderExprs.Select(o =>
@@ -175,6 +199,7 @@ public static class SqlAstQueryRewriter
 
         return sb.ToString();
     }
+
     private static string RenderSetExpr(object? body, AstRenderContext ctx, string? topLimitForMsSql)
     {
         if (body == null) return string.Empty;
@@ -222,7 +247,10 @@ public static class SqlAstQueryRewriter
 
         if (ctx.Target == DatabaseEngineType.MsSql && topLimitForMsSql != null)
         {
-            sb.Append($"TOP ({topLimitForMsSql}) ");
+            var cleanTop = topLimitForMsSql.Trim('(', ')').Trim();
+            sb.Append(cleanTop.Equals("100 PERCENT", StringComparison.OrdinalIgnoreCase)
+                ? "TOP 100 PERCENT "
+                : $"TOP ({cleanTop}) ");
         }
         else
         {
@@ -333,7 +361,12 @@ public static class SqlAstQueryRewriter
         if (jc == null) return string.Empty;
         var tName = jc.GetType().Name;
         if (tName.Contains("On"))
-            return $" ON {RenderNode(GetProp(jc, "Expression"), ctx)}";
+        {
+            var onSql = RenderNode(GetProp(jc, "Expression"), ctx);
+            if (ctx.Target == DatabaseEngineType.MsSql && (onSql == "1" || onSql.Equals("TRUE", StringComparison.OrdinalIgnoreCase)))
+                onSql = "1 = 1";
+            return $" ON {onSql}";
+        }
         if (tName.Contains("Using"))
         {
             var ids = GetEnumerable(GetProp(jc, "Identifiers") ?? GetProp(jc, "Columns"))
@@ -464,6 +497,17 @@ public static class SqlAstQueryRewriter
                 };
             }
 
+            if (opName is "Plus" or "Minus" && ctx.Target == DatabaseEngineType.MsSql)
+            {
+                var intMatch = Regex.Match(right, @"INTERVAL\s+'(\d+)\s+([a-zA-Z]+?)s?'", RegexOptions.IgnoreCase);
+                if (intMatch.Success)
+                {
+                    var amount = opName == "Minus" ? $"-{intMatch.Groups[1].Value}" : intMatch.Groups[1].Value;
+                    var unit = intMatch.Groups[2].Value.ToUpperInvariant();
+                    return $"DATEADD({unit}, {amount}, {left})";
+                }
+            }
+
             var opSymbol = opName switch
             {
                 "Plus" => "+",
@@ -546,17 +590,49 @@ public static class SqlAstQueryRewriter
             var op = GetProp(node, "Operand");
             if (op != null) sb.Append($" {RenderNode(op, ctx)}");
 
-            foreach (var branch in GetEnumerable(GetProp(node, "Conditions")))
+            var conds = GetEnumerable(GetProp(node, "Conditions")).ToList();
+            var results = GetEnumerable(GetProp(node, "Results")).ToList();
+
+            if (conds.Count != 0 && results.Count == conds.Count)
             {
-                var c = RenderNode(GetProp(branch, "Condition"), ctx);
-                var r = RenderNode(GetProp(branch, "Result"), ctx);
-                sb.Append($" WHEN {c} THEN {r}");
+                for (int i = 0; i < conds.Count; i++)
+                {
+                    sb.Append($" WHEN {RenderNode(conds[i], ctx)} THEN {RenderNode(results[i], ctx)}");
+                }
+            }
+            else
+            {
+                foreach (var branch in conds)
+                {
+                    var c = RenderNode(GetProp(branch, "Condition") ?? GetProp(branch, "When"), ctx);
+                    var r = RenderNode(GetProp(branch, "Result") ?? GetProp(branch, "Then"), ctx);
+                    sb.Append($" WHEN {c} THEN {r}");
+                }
             }
 
             var elseRes = GetProp(node, "ElseResult");
             if (elseRes != null) sb.Append($" ELSE {RenderNode(elseRes, ctx)}");
             sb.Append(" END");
             return sb.ToString();
+        }
+
+        if (tName == "Position")
+        {
+            var sub = RenderNode(GetProp(node, "Expr") ?? GetProp(node, "Expression"), ctx);
+            var targetStr = RenderNode(GetProp(node, "In"), ctx);
+            return ctx.Target switch
+            {
+                DatabaseEngineType.MsSql => $"CHARINDEX({sub}, {targetStr})",
+                DatabaseEngineType.MySql => $"LOCATE({sub}, {targetStr})",
+                _ => $"POSITION({sub} IN {targetStr})"
+            };
+        }
+
+        if (tName is "Floor" or "Ceil")
+        {
+            var inner = RenderNode(GetProp(node, "Expr") ?? GetProp(node, "Expression"), ctx);
+            var fn = tName == "Ceil" && ctx.Target == DatabaseEngineType.MsSql ? "CEILING" : tName.ToUpperInvariant();
+            return $"{fn}({inner})";
         }
 
         if (tName == "Cast")
@@ -813,6 +889,11 @@ public static class SqlAstQueryRewriter
                 return ctx.Target == DatabaseEngineType.MsSql
                     ? $"REPLICATE({args.ElementAt(0)}, {args.ElementAt(1)})"
                     : $"REPEAT({args.ElementAt(0)}, {args.ElementAt(1)})";
+
+            case "QUARTER" when args.Count == 1:
+                return ctx.Target == DatabaseEngineType.MsSql
+                    ? $"DATEPART(QUARTER, {args.ElementAt(0)})"
+                    : $"QUARTER({args.ElementAt(0)})";
         }
 
         if (BuiltInFunctions.Contains(upper))
@@ -850,9 +931,29 @@ public static class SqlAstQueryRewriter
 
         var frame = GetProp(spec, "WindowFrame");
         if (frame != null)
-            parts.Add(CallToSql(frame));
+        {
+            var units = GetProp(frame, "Units")?.ToString()?.ToUpperInvariant() ?? "ROWS";
+            var startBound = FormatWindowBound(GetProp(frame, "StartBound"), ctx);
+            var endBound = FormatWindowBound(GetProp(frame, "EndBound"), ctx);
+            parts.Add(!string.IsNullOrEmpty(endBound)
+                ? $"{units} BETWEEN {startBound} AND {endBound}"
+                : $"{units} {startBound}");
+        }
 
         return parts.Count != 0 ? string.Join(" ", parts) : CallToSql(overObj).Trim('(', ')');
+    }
+
+    private static string FormatWindowBound(object? bound, AstRenderContext ctx)
+    {
+        if (bound == null) return string.Empty;
+        var bType = bound.GetType().Name;
+        if (bType.Contains("CurrentRow")) return "CURRENT ROW";
+        var expr = GetProp(bound, "Expression") ?? GetProp(bound, "Expr");
+        var valStr = expr != null ? RenderNode(expr, ctx) : "UNBOUNDED";
+        if (string.IsNullOrWhiteSpace(valStr)) valStr = "UNBOUNDED";
+        if (bType.Contains("Preceding")) return $"{valStr} PRECEDING";
+        if (bType.Contains("Following")) return $"{valStr} FOLLOWING";
+        return CallToSql(bound);
     }
 
     private static string MapDataType(string rawTypeSql, AstRenderContext ctx)

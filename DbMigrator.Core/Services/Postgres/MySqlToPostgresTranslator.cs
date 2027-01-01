@@ -152,6 +152,7 @@ public class MySqlToPostgresTranslator : IProgrammabilityTranslator
         var pgSchema = _mapper.FormatSchema("public", options);
         var pgProc = _mapper.FormatIdentifier(m.Groups[1].Value, options);
         var pgParams = ParseMySqlParams(m.Groups[2].Value, options);
+        bool hasOutParams = pgParams.Any(p => p.StartsWith("INOUT ", StringComparison.OrdinalIgnoreCase) || p.StartsWith("OUT ", StringComparison.OrdinalIgnoreCase));
         var (decls, body) = TranslateRoutineBody(obj.Definition[(bodyIdx + 5)..], options);
 
         body = Regex.Replace(body, @"""public""\.""?(varchar|numeric|integer|bigint|text|boolean|date|timestamp)""?", "$1", RegexOptions.IgnoreCase);
@@ -221,7 +222,11 @@ public class MySqlToPostgresTranslator : IProgrammabilityTranslator
             fnSb.AppendLine("END;");
             fnSb.AppendLine("$$;");
 
-            return new ConvertedProgrammableObject(obj.Name, "FUNCTION (из PROC)", fnSb.ToString(), true);
+            string? warning = hasOutParams
+                ? "Процедура одновременно использует OUT/INOUT параметры и возвращает выборку (ResultSet). PostgreSQL запрещает OUT/INOUT параметры в функциях RETURNS TABLE — перепишите на PROCEDURE с REFCURSOR или уберите OUT-параметры."
+                : null;
+
+            return new ConvertedProgrammableObject(obj.Name, "FUNCTION (из PROC)", fnSb.ToString(), warning == null, warning);
         }
 
         var sb = new StringBuilder();
