@@ -689,6 +689,37 @@ public static class PlPgSqlNativeAstTranslator
                     @"\bDELETE\s+FROM\s+((?:\[[^\]]+\]|[a-zA-Z0-9_]+)(?:\.(?:\[[^\]]+\]|[a-zA-Z0-9_]+))?)\s+(?:AS\s+)?(\[[^\]]+\]|[a-zA-Z0-9_]+)\s+USING\s+((?:\[[^\]]+\]|[a-zA-Z0-9_]+)(?:\.(?:\[[^\]]+\]|[a-zA-Z0-9_]+))?)\s+(?:AS\s+)?(\[[^\]]+\]|[a-zA-Z0-9_]+)\s+WHERE\s+([\s\S]+?)(?=;|$)",
                     "DELETE $2 FROM $1 AS $2 INNER JOIN $3 AS $4 ON $5",
                     RegexOptions.IgnoreCase);
+
+                // 1. Переводим CURRENT_DATE - INTERVAL '1 year' / '30 days' -> DATEADD(YEAR, -1, CAST(SYSDATETIME() AS DATE))
+                sql = Regex.Replace(sql,
+                    @"\bCURRENT_DATE\s*-\s*INTERVAL\s*'(\d+)\s+(year|month|day|hour|minute|second)s?'",
+                    "DATEADD($2, -$1, CAST(SYSDATETIME() AS DATE))",
+                    RegexOptions.IgnoreCase);
+                sql = Regex.Replace(sql, @"\bCURRENT_DATE\b", "CAST(SYSDATETIME() AS DATE)", RegexOptions.IgnoreCase);
+
+                // 2. Переводим PostgreSQL WITH cte AS (DELETE FROM src WHERE cond RETURNING c1, c2) INSERT INTO dst (d1, d2, d3) SELECT c1, c2, expr FROM cte
+                // в нативный T-SQL: DELETE FROM src OUTPUT deleted.c1, deleted.c2, expr INTO dst (d1, d2, d3) WHERE cond
+                sql = Regex.Replace(sql,
+                    @"\bWITH\s+[a-zA-Z_]\w*\s+AS\s*\(\s*DELETE\s+FROM\s+((?:\[[^\]]+\]|[a-zA-Z0-9_]+)(?:\.(?:\[[^\]]+\]|[a-zA-Z0-9_]+))?)\s+WHERE\s+([\s\S]+?)\s+RETURNING\s+([\s\S]+?)\)\s*INSERT\s+INTO\s+((?:\[[^\]]+\]|[a-zA-Z0-9_]+)(?:\.(?:\[[^\]]+\]|[a-zA-Z0-9_]+))?)\s*\(([^)]+)\)\s*SELECT\s+([\s\S]+?)\s+FROM\s+[a-zA-Z_]\w*\s*(?=;|$)",
+                    m =>
+                    {
+                        var srcTbl = m.Groups[1].Value.Trim();
+                        var whereCond = m.Groups[2].Value.Trim();
+                        var dstTbl = m.Groups[4].Value.Trim();
+                        var dstCols = m.Groups[5].Value.Trim();
+                        var selectItems = m.Groups[6].Value.Trim();
+
+                        // В списке SELECT заменяем имена возвращаемых колонок на deleted.<col>
+                        var retCols = m.Groups[3].Value.Split(',').Select(c => c.Trim()).Where(c => !string.IsNullOrEmpty(c)).ToList();
+                        var outputCols = selectItems;
+                        foreach (var rc in retCols)
+                        {
+                            outputCols = Regex.Replace(outputCols, $@"\b{Regex.Escape(rc)}\b", $"deleted.{rc}", RegexOptions.IgnoreCase);
+                        }
+
+                        return $"DELETE FROM {srcTbl}\n    OUTPUT {outputCols}\n    INTO {dstTbl} ({dstCols})\n    WHERE {whereCond}";
+                    },
+                    RegexOptions.IgnoreCase);
             }
             else
             {

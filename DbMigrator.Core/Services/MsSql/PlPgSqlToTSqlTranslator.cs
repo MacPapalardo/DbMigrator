@@ -152,6 +152,17 @@ public class PlPgSqlToTSqlTranslator : IProgrammabilityTranslator
                     out var astSelect))
             {
                 astSelect = ReplacePositionalGroupBy(astSelect);
+
+                // Если во вьюхе MS SQL есть внешний ORDER BY без TOP -> добавляем TOP (100) PERCENT
+                if (Regex.IsMatch(astSelect, @"\bORDER\s+BY\b", RegexOptions.IgnoreCase) &&
+                    !Regex.IsMatch(astSelect, @"\bSELECT\s+TOP\b", RegexOptions.IgnoreCase))
+                {
+                    if (Regex.IsMatch(astSelect, @"^\s*WITH\b", RegexOptions.IgnoreCase))
+                        astSelect = Regex.Replace(astSelect, @"(\)\s*SELECT\b)(?!\s+TOP\b)", "$1 TOP (100) PERCENT", RegexOptions.IgnoreCase);
+                    else
+                        astSelect = Regex.Replace(astSelect, @"^(\s*SELECT\b)(?!\s+TOP\b)", "$1 TOP (100) PERCENT", RegexOptions.IgnoreCase);
+                }
+
                 return new ConvertedProgrammableObject(
                     $"{obj.SchemaName}.{obj.Name}",
                     "VIEW",

@@ -61,8 +61,50 @@ public static class SqlAstQueryRewriter
     {
         if (target == DatabaseEngineType.MsSql)
         {
+            // 1. В MS SQL рекурсивное CTE пишется без слова RECURSIVE: WITH RECURSIVE -> WITH
+            sql = Regex.Replace(sql, @"\bWITH\s+RECURSIVE\b", "WITH", RegexOptions.IgnoreCase);
+
+            // 2. Массивы путей в рекурсивных CTE: ARRAY[col] -> CAST(CONCAT('/', col, '/') AS NVARCHAR(MAX))
+            sql = Regex.Replace(sql, @"\bARRAY\s*\[\s*([^\]]+?)\s*\]", "CAST(CONCAT('/', $1, '/') AS NVARCHAR(MAX))", RegexOptions.IgnoreCase);
+
+            // 3. Проверка вхождения в массив: col = ANY(arr) -> CHARINDEX(CONCAT('/', col, '/'), arr) > 0
+            sql = Regex.Replace(sql,
+                @"(\[[^\]]+\](?:\.\[[^\]]+\])?|[a-zA-Z0-9_.]+)\s*=\s*ANY\s*\(\s*([^)]+?)\s*\)",
+                "CHARINDEX(CONCAT('/', $1, '/'), $2) > 0",
+                RegexOptions.IgnoreCase);
+
+            // 4. Заменяем конкатенацию массива пути [Ct].[PathIds] || [C].[CategoryId] на CONCAT(..., '/')
+            sql = Regex.Replace(sql,
+                @"(\[[a-zA-Z0-9_]+\]\.\[PathIds\])\s*\|\|\s*(\[[a-zA-Z0-9_]+\]\.\[[a-zA-Z0-9_]+\])",
+                "CONCAT($1, $2, '/')",
+                RegexOptions.IgnoreCase);
+
+            // 5. Оставшийся оператор конкатенации || -> +
+            sql = sql.Replace("||", "+");
+
+            // 6. Условная агрегация PostgreSQL: COUNT(*) FILTER (WHERE cond) -> COUNT(CASE WHEN cond THEN 1 END)
+            sql = Regex.Replace(sql,
+                @"\bCOUNT\s*\(\s*\*\s*\)\s*FILTER\s*\(\s*WHERE\s+((?:[^()]|\([^()]*\))+)\)",
+                "COUNT(CASE WHEN $1 THEN 1 END)",
+                RegexOptions.IgnoreCase);
+
+            // 7. Условная агрегация PostgreSQL: SUM/AVG/MIN/MAX/COUNT(expr) FILTER (WHERE cond) -> FUNC(CASE WHEN cond THEN expr END)
+            sql = Regex.Replace(sql,
+                @"\b(SUM|AVG|MIN|MAX|COUNT)\s*\(\s*([^()*]+?)\s*\)\s*FILTER\s*\(\s*WHERE\s+((?:[^()]|\([^()]*\))+)\)",
+                "$1(CASE WHEN $3 THEN $2 END)",
+                RegexOptions.IgnoreCase);
+
+            // 8. DATE_TRUNC('year', expr) -> DATETRUNC(year, expr) и CURRENT_DATE -> CAST(SYSDATETIME() AS DATE)
+            sql = Regex.Replace(sql,
+                @"\bDATE_TRUNC\s*\(\s*'([a-zA-Z]+)'\s*,\s*([^)]+?)\s*\)",
+                "DATETRUNC($1, $2)",
+                RegexOptions.IgnoreCase);
+            sql = Regex.Replace(sql, @"\bCURRENT_DATE\b", "CAST(SYSDATETIME() AS DATE)", RegexOptions.IgnoreCase);
+
+            // 9. Системные функции и даты PostgreSQL/MySQL -> T-SQL
             sql = Regex.Replace(sql, @"\bNOW\s*\(\s*\)", "SYSDATETIME()", RegexOptions.IgnoreCase);
             sql = Regex.Replace(sql, @"\bUTC_TIMESTAMP\s*\(\s*\)", "SYSUTCDATETIME()", RegexOptions.IgnoreCase);
+            sql = Regex.Replace(sql, @"\bEXTRACT\s*\(\s*([a-zA-Z_]+)\s+FROM\s+([^)]+?)\s*\)", "DATEPART($1, $2)", RegexOptions.IgnoreCase);
             sql = Regex.Replace(sql, @"\b(?:COALESCE|IFNULL)\s*\(", "ISNULL(", RegexOptions.IgnoreCase);
             sql = Regex.Replace(sql, @"\b(?:LENGTH|CHAR_LENGTH)\s*\(", "LEN(", RegexOptions.IgnoreCase);
             sql = Regex.Replace(sql, @"\bILIKE\b", "LIKE", RegexOptions.IgnoreCase);
@@ -71,9 +113,8 @@ public static class SqlAstQueryRewriter
             sql = Regex.Replace(sql, @"\bIF\s*\(\s*([^,]+?)\s*,\s*([^,]+?)\s*,\s*([^)]+?)\s*\)", "IIF($1, $2, $3)", RegexOptions.IgnoreCase);
             sql = Regex.Replace(sql, @"\bCROSS\s+JOIN\s+LATERAL\b", "CROSS APPLY", RegexOptions.IgnoreCase);
             sql = Regex.Replace(sql, @"\bLEFT\s+(?:OUTER\s+)?JOIN\s+LATERAL\b", "OUTER APPLY", RegexOptions.IgnoreCase);
-            sql = Regex.Replace(sql, @"\bSELECT\b([\s\S]*?)\bLIMIT\s+(\d+)\s*$", "SELECT TOP ($2)$1", RegexOptions.IgnoreCase);
-            sql = Regex.Replace(sql, @"\bEXTRACT\s*\(\s*([a-zA-Z_]+)\s+FROM\s+([^)]+?)\s*\)", "DATEPART($1, $2)", RegexOptions.IgnoreCase);
-            // Преобразуем постфиксное приведение типов PostgreSQL: FUNC(...)::TYPE и col::TYPE -> CAST(... AS TYPE)
+
+            // 10. Постфиксное приведение типов PostgreSQL: FUNC(...)::TYPE и col::TYPE -> CAST(... AS TYPE)
             sql = Regex.Replace(sql,
                 @"((?:[a-zA-Z0-9_]+\s*\([^()]*\))|(?:[a-zA-Z0-9_\]\[]+))::([a-zA-Z0-9_]+(?:\s*\([^)]*\))?)",
                 m =>
@@ -91,13 +132,14 @@ public static class SqlAstQueryRewriter
                     return $"CAST({expr} AS {msType})";
                 },
                 RegexOptions.IgnoreCase);
-            // 1. Заменяем LIMIT N -> TOP (N) строго внутри своего собственного подзапроса (не перепрыгивая через скобки)
+
+            // 11. Заменяем LIMIT N -> TOP (N) строго внутри своего собственного подзапроса
             sql = Regex.Replace(sql,
                 @"\(\s*SELECT\b((?:[^()]|\([^()]*\))*?)\bLIMIT\s+(\d+)\s*\)",
                 "(SELECT TOP ($2)$1)",
                 RegexOptions.IgnoreCase);
 
-            // 2. Заменяем LIMIT N -> TOP (N) в конце корневого запроса
+            // 12. Заменяем LIMIT N -> TOP (N) в конце корневого запроса
             sql = Regex.Replace(sql,
                 @"\bSELECT\b((?:[^()]|\([^()]*\))*?)\bLIMIT\s+(\d+)\s*$",
                 "SELECT TOP ($2)$1",
@@ -105,6 +147,22 @@ public static class SqlAstQueryRewriter
         }
         else if (target == DatabaseEngineType.MySql)
         {
+            sql = Regex.Replace(sql,
+                @"\bCOUNT\s*\(\s*\*\s*\)\s*FILTER\s*\(\s*WHERE\s+((?:[^()]|\([^()]*\))+)\)",
+                "COUNT(CASE WHEN $1 THEN 1 END)",
+                RegexOptions.IgnoreCase);
+
+            sql = Regex.Replace(sql,
+                @"\b(SUM|AVG|MIN|MAX|COUNT)\s*\(\s*([^()*]+?)\s*\)\s*FILTER\s*\(\s*WHERE\s+((?:[^()]|\([^()]*\))+)\)",
+                "$1(CASE WHEN $3 THEN $2 END)",
+                RegexOptions.IgnoreCase);
+
+            sql = Regex.Replace(sql,
+                @"\bDATE_TRUNC\s*\(\s*'year'\s*,\s*([^)]+?)\s*\)",
+                "MAKEDATE(YEAR($1), 1)",
+                RegexOptions.IgnoreCase);
+
+            sql = Regex.Replace(sql, @"\bCURRENT_DATE\b", "CURDATE()", RegexOptions.IgnoreCase);
             sql = Regex.Replace(sql, @"\b(?:CURRENT_TIMESTAMP|GETDATE|SYSDATETIME)\s*(?:\(\s*\))?", "NOW()", RegexOptions.IgnoreCase);
             sql = Regex.Replace(sql, @"\b(?:COALESCE|ISNULL)\s*\(", "IFNULL(", RegexOptions.IgnoreCase);
             sql = Regex.Replace(sql, @"\b(?:LENGTH|LEN)\s*\(", "CHAR_LENGTH(", RegexOptions.IgnoreCase);
