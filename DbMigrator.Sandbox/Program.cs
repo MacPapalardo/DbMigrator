@@ -211,7 +211,8 @@ static List<ProgrammableObject> ParseInputObjects(string rawSql, DatabaseEngineT
         }
         else if (Regex.IsMatch(clean, @"^\s*(?:WITH|SELECT|INSERT|UPDATE|DELETE)\b", RegexOptions.IgnoreCase))
         {
-            bool isDml = Regex.IsMatch(clean, @"\b(?:INSERT\s+INTO|UPDATE\s+\w+\s+SET|DELETE\s+FROM)\b", RegexOptions.IgnoreCase);
+            bool isDml = Regex.IsMatch(clean, @"^\s*(?:INSERT|UPDATE|DELETE)\b", RegexOptions.IgnoreCase) ||
+                         Regex.IsMatch(clean, @"\)\s*(?:INSERT|UPDATE|DELETE)\b", RegexOptions.IgnoreCase);
 
             if (source == DatabaseEngineType.PostgreSql)
             {
@@ -252,6 +253,7 @@ static List<ProgrammableObject> ParseInputObjects(string rawSql, DatabaseEngineT
                 });
             }
         }
+
 
 
 

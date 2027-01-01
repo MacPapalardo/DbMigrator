@@ -137,6 +137,16 @@ public class PlPgSqlToTSqlTranslator : IProgrammabilityTranslator
 
     private ConvertedProgrammableObject ConvertView(ProgrammableObject obj, MigrationOptions options)
     {
+        if (Regex.IsMatch(obj.Definition, @"(?:->>|->|@>|jsonb_array_elements|json_array_elements)", RegexOptions.IgnoreCase))
+        {
+            return new ConvertedProgrammableObject(
+                $"{obj.SchemaName}.{obj.Name}",
+                "VIEW",
+                $"/* Требуется ручная адаптация JSONB в OPENJSON / JSON_VALUE:\n{obj.Definition}\n*/",
+                false,
+                "Содержит специфичные операторы/функции PostgreSQL JSONB (->, ->>, @>, jsonb_array_elements), требующие переписывания на OPENJSON / JSON_VALUE в T-SQL.");
+        }
+
         var msSchema = _mapper.FormatSchema(obj.SchemaName, options);
         var msView = _mapper.FormatIdentifier(obj.Name, options);
 
@@ -333,11 +343,8 @@ public class PlPgSqlToTSqlTranslator : IProgrammabilityTranslator
         var funcSchema = m.Groups[6].Value;
         var funcName = m.Groups[7].Value;
 
-        // Извлекаем переходные таблицы PostgreSQL: REFERENCING NEW TABLE AS new_rows / OLD TABLE AS old_rows
         var newTableMatch = Regex.Match(raw, @"\bREFERENCING\s+[\s\S]*?\bNEW\s+TABLE\s+(?:AS\s+)?""?(\w+)""?", RegexOptions.IgnoreCase);
         var oldTableMatch = Regex.Match(raw, @"\bREFERENCING\s+[\s\S]*?\bOLD\s+TABLE\s+(?:AS\s+)?""?(\w+)""?", RegexOptions.IgnoreCase);
-
-        // Извлекаем условие WHEN (...) из шапки CREATE TRIGGER (если оно задано и не является общим OLD.* IS DISTINCT FROM NEW.*)
         var whenMatch = Regex.Match(raw, @"\bWHEN\s*\(([\s\S]+?)\)\s*EXECUTE\b", RegexOptions.IgnoreCase);
 
         ProgrammableObject? fnObj = null;
@@ -352,6 +359,15 @@ public class PlPgSqlToTSqlTranslator : IProgrammabilityTranslator
                 $"Триггерная функция '{funcName}' не найдена в списке объектов.");
         }
 
+        // Проверяем динамические системные переменные/JSON-функции PostgreSQL, не имеющие прямого аналога в T-SQL
+        if (Regex.IsMatch(fnObj.Definition, @"\b(?:to_jsonb|row_to_json|TG_OP|TG_ARGV|TG_TABLE_NAME|TG_TABLE_SCHEMA|TG_NARGS)\b", RegexOptions.IgnoreCase))
+        {
+            return new ConvertedProgrammableObject($"{obj.SchemaName}.{obj.Name}", "TRIGGER",
+                $"/* Динамический триггер аудита PostgreSQL (требует переписывания на FOR JSON PATH в T-SQL):\n{raw}\n\n{fnObj.Definition}\n*/",
+                false,
+                "Использует динамические мета-переменные/функции PostgreSQL (to_jsonb, TG_OP, TG_ARGV, TG_TABLE_NAME), требующие переписывания на FOR JSON PATH в MS SQL.");
+        }
+
         var bodyMatch = Regex.Match(fnObj.Definition, @"AS\s+\$([^$]*)\$([\s\S]*?)\$\1\$", RegexOptions.IgnoreCase);
         if (!bodyMatch.Success)
         {
@@ -360,7 +376,6 @@ public class PlPgSqlToTSqlTranslator : IProgrammabilityTranslator
                 "Не удалось прочитать тело триггерной функции.");
         }
 
-        // Если в триггерной функции PostgreSQL используется RETURN NULL при DELETE -> в MS SQL это INSTEAD OF DELETE
         bool isSoftDeleteCancel = Regex.IsMatch(fnObj.Definition, @"\bRETURN\s+NULL\s*;", RegexOptions.IgnoreCase)
                                   && eventsRaw.Contains("DELETE", StringComparison.OrdinalIgnoreCase);
 
@@ -370,7 +385,6 @@ public class PlPgSqlToTSqlTranslator : IProgrammabilityTranslator
             translatedBody = TranslatePlPgSqlBlock(fnBody, options, isTableFunction: false);
         }
 
-        // Заменяем имена переходных таблиц REFERENCING NEW/OLD TABLE на inserted / deleted
         if (newTableMatch.Success)
         {
             var rawNewAlias = newTableMatch.Groups[1].Value;
@@ -386,7 +400,6 @@ public class PlPgSqlToTSqlTranslator : IProgrammabilityTranslator
             translatedBody = Regex.Replace(translatedBody, $@"\b{Regex.Escape(rawOldAlias)}\b", "deleted", RegexOptions.IgnoreCase);
         }
 
-        // Убираем RETURN NULL; если оно попало из AST, и переводим TRUE/FALSE -> 1/0
         translatedBody = Regex.Replace(translatedBody, @"\bRETURN\s+NULL\s*;", "", RegexOptions.IgnoreCase);
         translatedBody = Regex.Replace(translatedBody, @"\bTRUE\b", "1", RegexOptions.IgnoreCase);
         translatedBody = Regex.Replace(translatedBody, @"\bFALSE\b", "0", RegexOptions.IgnoreCase);
@@ -408,18 +421,6 @@ public class PlPgSqlToTSqlTranslator : IProgrammabilityTranslator
             translatedBody = $"{updateStmt}\n{translatedBody}".Trim();
         }
 
-        // Если в шапке триггера было условие WHEN (...) с конкретными полями (не OLD.* IS DISTINCT FROM NEW.*)
-        if (whenMatch.Success)
-        {
-            var rawWhen = whenMatch.Groups[1].Value.Trim();
-            if (!rawWhen.Contains("*", StringComparison.Ordinal))
-            {
-                var translatedWhen = TranslateSqlExpressions(rawWhen, options);
-                translatedBody = $"IF ({translatedWhen})\nBEGIN\n{Indent(translatedBody.Trim())}\nEND;";
-            }
-        }
-
-        // Если в теле триггера используются NEW.[Col] и OLD.[Col] (из строкового триггера PG) — заменяем на inserted/deleted и подключаем их во FROM
         bool hasNewRef = Regex.IsMatch(translatedBody, @"\bNEW\.", RegexOptions.IgnoreCase);
         bool hasOldRef = Regex.IsMatch(translatedBody, @"\bOLD\.", RegexOptions.IgnoreCase);
 
@@ -430,7 +431,6 @@ public class PlPgSqlToTSqlTranslator : IProgrammabilityTranslator
             translatedBody = Regex.Replace(translatedBody, @"\binserted\.", "i.", RegexOptions.IgnoreCase);
             translatedBody = Regex.Replace(translatedBody, @"\bdeleted\.", "d.", RegexOptions.IgnoreCase);
 
-            // Если это SELECT ... FROM (VALUES ...) без таблиц inserted/deleted во FROM
             if (Regex.IsMatch(translatedBody, @"\bFROM\s*\(\s*VALUES\b", RegexOptions.IgnoreCase))
             {
                 var pkGuess = Regex.Match(translatedBody, @"\bi\.(\[[^\]]*Id\])", RegexOptions.IgnoreCase);
@@ -441,6 +441,16 @@ public class PlPgSqlToTSqlTranslator : IProgrammabilityTranslator
                     : (hasNewRef ? "FROM inserted AS i CROSS APPLY (" : "FROM deleted AS d CROSS APPLY (");
 
                 translatedBody = Regex.Replace(translatedBody, @"\bFROM\s*\(\s*VALUES\b", $"{joinClause}\n            VALUES", RegexOptions.IgnoreCase);
+            }
+        }
+
+        if (whenMatch.Success)
+        {
+            var rawWhen = whenMatch.Groups[1].Value.Trim();
+            if (!rawWhen.Contains("*", StringComparison.Ordinal))
+            {
+                var translatedWhen = TranslateSqlExpressions(rawWhen, options);
+                translatedBody = $"IF ({translatedWhen})\nBEGIN\n{Indent(translatedBody.Trim())}\nEND;";
             }
         }
 

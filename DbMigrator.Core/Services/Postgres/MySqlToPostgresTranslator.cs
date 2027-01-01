@@ -63,6 +63,16 @@ public class MySqlToPostgresTranslator : IProgrammabilityTranslator
 
     private ConvertedProgrammableObject ConvertView(ProgrammableObject obj, MigrationOptions options)
     {
+        if (Regex.IsMatch(obj.Definition, @"(?:->>|\bJSON_TABLE\b|\bJSON_EXTRACT\b|\bJSON_UNQUOTE\b)", RegexOptions.IgnoreCase))
+        {
+            return new ConvertedProgrammableObject(
+                obj.Name,
+                "VIEW",
+                $"/* Требуется ручная адаптация MySQL JSON в jsonb_to_recordset / jsonb_array_elements:\n{obj.Definition}\n*/",
+                false,
+                "Содержит специфичные операторы/функции MySQL JSON (->>, JSON_TABLE, JSON_EXTRACT), требующие переписывания на jsonb_to_recordset / jsonb_array_elements / #>> в PostgreSQL.");
+        }
+
         var pgSchema = _mapper.FormatSchema("public", options);
         var pgView = _mapper.FormatIdentifier(obj.Name, options);
 
@@ -422,6 +432,24 @@ public class MySqlToPostgresTranslator : IProgrammabilityTranslator
             var fmt = options.ConvertIdentifiersToSnakeCase ? _mapper.FormatIdentifier(word, options) : word;
             return isCall ? $"\"public\".{fmt}(" : fmt;
         });
+
+        // Переводим GROUP_CONCAT(expr [ORDER BY ord] [SEPARATOR 'sep']) -> STRING_AGG((expr)::text, 'sep' [ORDER BY ord])
+        sql = Regex.Replace(sql,
+            @"\bGROUP_CONCAT\s*\(\s*([\s\S]+?)(?:\s+ORDER\s+BY\s+([\s\S]+?))?(?:\s+SEPARATOR\s+('[^']*'))?\s*\)",
+            m =>
+            {
+                var expr = m.Groups[1].Value.Trim();
+                var ord = m.Groups[2].Success ? $" ORDER BY {m.Groups[2].Value.Trim()}" : "";
+                var sep = m.Groups[3].Success ? m.Groups[3].Value : "','";
+                return $"STRING_AGG(({expr})::text, {sep}{ord})";
+            },
+            RegexOptions.IgnoreCase);
+
+        // Переводим GROUP BY col1, col2 WITH ROLLUP -> GROUP BY ROLLUP(col1, col2)
+        sql = Regex.Replace(sql,
+            @"\bGROUP\s+BY\s+([^\r\n;]+?)\s+WITH\s+ROLLUP\b",
+            "GROUP BY ROLLUP($1)",
+            RegexOptions.IgnoreCase);
 
         return sql;
     }

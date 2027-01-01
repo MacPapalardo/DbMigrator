@@ -15,10 +15,12 @@ public class MySqlToTSqlTranslator : IProgrammabilityTranslator
         "SELECT", "FROM", "WHERE", "AND", "OR", "NOT", "IN", "IS", "NULL", "AS", "ON",
         "INNER", "LEFT", "RIGHT", "FULL", "OUTER", "CROSS", "JOIN", "GROUP", "BY",
         "ORDER", "ASC", "DESC", "HAVING", "DISTINCT", "TOP", "UNION", "ALL", "CASE",
-        "WHEN", "THEN", "ELSE", "END", "BETWEEN", "LIKE", "EXISTS", "CAST", "ISNULL",
+        "WHEN", "THEN", "ELSE", "ELSEIF", "END", "BETWEEN", "LIKE", "EXISTS", "CAST", "ISNULL",
         "LEN", "SYSDATETIME", "SYSUTCDATETIME", "NEWID", "COUNT", "SUM", "AVG", "MIN", "MAX",
-        "IIF", "CHARINDEX", "REPLICATE", "SCOPE_IDENTITY", "DECLARE", "SET", "IF", "ELSE",
-        "BEGIN", "WHILE", "RETURN", "RETURNS", "INTO", "INSERT", "VALUES", "UPDATE", "DELETE", "DROP"
+        "IIF", "CHARINDEX", "REPLICATE", "SCOPE_IDENTITY", "DECLARE", "SET", "IF",
+        "BEGIN", "WHILE", "RETURN", "RETURNS", "INTO", "INSERT", "VALUES", "UPDATE", "DELETE", "DROP",
+        "CURSOR", "LOCAL", "FAST_FORWARD", "FOR", "OPEN", "FETCH", "NEXT", "CLOSE", "DEALLOCATE",
+        "TRANSACTION", "COMMIT", "ROLLBACK", "THROW", "TRY", "CATCH", "TRANCOUNT", "FETCH_STATUS"
     };
 
     public List<ConvertedProgrammableObject> ConvertBatch(IEnumerable<ProgrammableObject> objects, MigrationOptions options)
@@ -54,6 +56,16 @@ public class MySqlToTSqlTranslator : IProgrammabilityTranslator
         var type = obj.ObjectType.ToUpperInvariant();
         if (type == "VIEW")
         {
+            if (Regex.IsMatch(obj.Definition, @"(?:->>|\bJSON_TABLE\b|\bJSON_EXTRACT\b|\bJSON_UNQUOTE\b)", RegexOptions.IgnoreCase))
+            {
+                return new ConvertedProgrammableObject(
+                    obj.Name,
+                    "VIEW",
+                    $"/* Требуется ручная адаптация MySQL JSON в OPENJSON / JSON_VALUE:\n{obj.Definition}\n*/",
+                    false,
+                    "Содержит специфичные операторы/функции MySQL JSON (->>, JSON_TABLE, JSON_EXTRACT), требующие переписывания на OPENJSON / JSON_VALUE в T-SQL.");
+            }
+
             var msView = _mapper.FormatIdentifier(obj.Name, options);
 
             var asIdx = obj.Definition.IndexOf(" AS", StringComparison.OrdinalIgnoreCase);
@@ -75,7 +87,6 @@ public class MySqlToTSqlTranslator : IProgrammabilityTranslator
                 }
             }
 
-            // Резервный регулярный перевод
             var sql = Regex.Replace(obj.Definition,
                 @"CREATE\s+(?:OR\s+REPLACE\s+)?VIEW\s+`?[^`\s]+`?\s+AS",
                 $"CREATE OR ALTER VIEW [dbo].{msView} AS",
@@ -99,9 +110,9 @@ public class MySqlToTSqlTranslator : IProgrammabilityTranslator
                 return new ConvertedProgrammableObject(obj.Name, "FUNCTION", $"/*\n{obj.Definition}\n*/", false, "Не удалось разобрать функцию MySQL.");
 
             var msFunc = _mapper.FormatIdentifier(m.Groups[1].Value, options);
-            var msParams = ParseMySqlParams(m.Groups[2].Value, options);
+            var msParams = ParseMySqlParams(m.Groups[2].Value, options, out var paramVars);
             var retType = MapMySqlType(m.Groups[3].Value.Trim());
-            var body = TranslateRoutineBody(obj.Definition[(bodyIdx + 5)..], options);
+            var body = TranslateRoutineBody(obj.Definition[(bodyIdx + 5)..], options, paramVars);
 
             var sb = new StringBuilder();
             sb.AppendLine($"CREATE OR ALTER FUNCTION [dbo].{msFunc}({string.Join(", ", msParams)})");
@@ -113,10 +124,8 @@ public class MySqlToTSqlTranslator : IProgrammabilityTranslator
 
             return new ConvertedProgrammableObject(obj.Name, "FUNCTION", sb.ToString(), true);
         }
-
         if (type == "PROCEDURE")
         {
-            // Ищем заголовок PROCEDURE `name`( ... ) до начала тела (DETERMINISTIC / COMMENT / SQL SECURITY / BEGIN)
             var m = Regex.Match(obj.Definition,
                 @"CREATE\s+[\s\S]*?PROCEDURE\s+`?(\w+)`?\s*\(([\s\S]*?)\)\s*(?:COMMENT|LANGUAGE|DETERMINISTIC|NOT\s+DETERMINISTIC|CONTAINS\s+SQL|NO\s+SQL|READS\s+SQL|MODIFIES\s+SQL|SQL\s+SECURITY|BEGIN)",
                 RegexOptions.IgnoreCase);
@@ -126,12 +135,12 @@ public class MySqlToTSqlTranslator : IProgrammabilityTranslator
                 return new ConvertedProgrammableObject(obj.Name, "PROCEDURE", $"/*\n{obj.Definition}\n*/", false, "Не удалось разобрать процедуру MySQL.");
 
             var msProc = _mapper.FormatIdentifier(m.Groups[1].Value, options);
-            var msParams = ParseMySqlParams(m.Groups[2].Value, options);
-            var body = TranslateRoutineBody(obj.Definition[(bodyIdx + 5)..], options);
+            var msParams = ParseMySqlParams(m.Groups[2].Value, options, out var paramVars);
+            var body = TranslateRoutineBody(obj.Definition[(bodyIdx + 5)..], options, paramVars);
 
             var sb = new StringBuilder();
             sb.AppendLine($"CREATE OR ALTER PROCEDURE [dbo].{msProc}");
-            if (msParams.Count > 0) sb.AppendLine(Indent(string.Join(",\n", msParams)));
+            if (msParams.Count != 0) sb.AppendLine(Indent(string.Join(",\n", msParams)));
             sb.AppendLine("AS");
             sb.AppendLine("BEGIN");
             sb.AppendLine("    SET NOCOUNT ON;");
@@ -162,7 +171,7 @@ public class MySqlToTSqlTranslator : IProgrammabilityTranslator
                 return string.Empty;
             }, RegexOptions.IgnoreCase);
 
-            if (newSets.Count > 0)
+            if (newSets.Count != 0)
             {
                 var pk = _mapper.FormatIdentifier("id", options);
                 body = $"UPDATE t\nSET {string.Join(", ", newSets)}\nFROM [dbo].{msTbl} t\nINNER JOIN inserted i ON t.{pk} = i.{pk};\n{body}".Trim();
@@ -186,11 +195,15 @@ public class MySqlToTSqlTranslator : IProgrammabilityTranslator
 
         return new ConvertedProgrammableObject(obj.Name, obj.ObjectType, $"/*\n{obj.Definition}\n*/", false, "Неподдерживаемый тип объекта.");
     }
-    private string TranslateRoutineBody(string rawBody, MigrationOptions options)
+
+    private string TranslateRoutineBody(string rawBody, MigrationOptions options, Dictionary<string, string>? initialVars = null)
     {
         var text = Regex.Replace(rawBody.Trim(), @"\bEND\s*;?\s*$", "", RegexOptions.IgnoreCase).Trim();
+        var knownVars = initialVars != null
+            ? new Dictionary<string, string>(initialVars, StringComparer.OrdinalIgnoreCase)
+            : new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
 
-        // 1. Запоминаем имена временных таблиц и переводим CREATE/DROP TEMPORARY TABLE
+        // 1. Временные таблицы
         var tempTables = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         text = Regex.Replace(text,
             @"CREATE\s+TEMPORARY\s+TABLE\s+`?(\w+)`?\s*\(([\s\S]*?)\)\s*;",
@@ -200,23 +213,61 @@ public class MySqlToTSqlTranslator : IProgrammabilityTranslator
                 tempTables.Add(rawTmp);
                 var pascalTmp = MsSqlTypeMapper.ToPascalCase(rawTmp);
                 tempTables.Add(pascalTmp);
-                return $"CREATE TABLE #{pascalTmp} ({TranslateMySqlExpressions(m.Groups[2].Value, options)});";
+                return $"CREATE TABLE #{pascalTmp} ({TranslateMySqlExpressions(m.Groups[2].Value, options, knownVars)});";
             },
             RegexOptions.IgnoreCase);
 
         text = Regex.Replace(text, @"DROP\s+TEMPORARY\s+TABLE\s+IF\s+EXISTS\s+`?(\w+)`?\s*;",
             m => $"DROP TABLE IF EXISTS #{MsSqlTypeMapper.ToPascalCase(m.Groups[1].Value)};", RegexOptions.IgnoreCase);
 
-        // 2. Объявляем локальные переменные DECLARE v_var type DEFAULT val;
-        text = Regex.Replace(text, @"\bDECLARE\s+(v_\w+)\s+([a-zA-Z0-9_\(\),\s]+?)(?:\s+DEFAULT\s+([^;]+))?;", m =>
+        // 2. Извлекаем курсоры MySQL (в T-SQL имя курсора пишется БЕЗ '@')
+        var cursors = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        var declarations = new List<string>();
+        text = Regex.Replace(text, @"\bDECLARE\s+`?([a-zA-Z_]\w*)`?\s+CURSOR\s+FOR\s+([\s\S]+?);", m =>
         {
-            var v = NormalizeVar(m.Groups[1].Value, options);
-            var t = MapMySqlType(m.Groups[2].Value.Trim());
-            var d = m.Groups[3].Success ? $" = {TranslateMySqlExpressions(m.Groups[3].Value.Trim(), options)}" : "";
-            return $"DECLARE {v} {t}{d};";
+            var rawCur = m.Groups[1].Value;
+            var msCur = options.ConvertIdentifiersToSnakeCase ? MsSqlTypeMapper.ToPascalCase(rawCur) : rawCur;
+            cursors[rawCur] = msCur;
+
+            var selectSql = TranslateMySqlExpressions(m.Groups[2].Value.Trim(), options, knownVars);
+            foreach (var kv in knownVars)
+            {
+                selectSql = selectSql.Replace(_mapper.FormatIdentifier(kv.Key, options), kv.Value, StringComparison.OrdinalIgnoreCase);
+            }
+            selectSql = Regex.Replace(selectSql, @"\bSELECT\b([\s\S]*?)\[?LIMIT\]?\s+(@?\w+|\d+)\s*$", "SELECT TOP ($2)$1", RegexOptions.IgnoreCase);
+            declarations.Add($"DECLARE {msCur} CURSOR LOCAL FAST_FORWARD FOR {selectSql};");
+            return string.Empty;
         }, RegexOptions.IgnoreCase);
 
-        // 3. Обработчик исключений MySQL (DECLARE EXIT HANDLER FOR SQLEXCEPTION) -> TRY...CATCH
+        string? doneVarRaw = null;
+        text = Regex.Replace(text,
+            @"\bDECLARE\s+CONTINUE\s+HANDLER\s+FOR\s+NOT\s+FOUND\s+SET\s+`?([a-zA-Z_]\w*)`?\s*=\s*(?:1|TRUE)\s*;",
+            m =>
+            {
+                doneVarRaw = m.Groups[1].Value;
+                return string.Empty;
+            },
+            RegexOptions.IgnoreCase);
+
+        // 3. Извлекаем DECLARE var type [DEFAULT val];
+        text = Regex.Replace(text, @"\bDECLARE\s+`?([a-zA-Z_]\w*)`?\s+([a-zA-Z0-9_\(\),\s]+?)(?:\s+DEFAULT\s+([^;]+))?;", m =>
+        {
+            var rawVar = m.Groups[1].Value;
+            if (rawVar.Equals("EXIT", StringComparison.OrdinalIgnoreCase) || rawVar.Equals("CONTINUE", StringComparison.OrdinalIgnoreCase))
+                return m.Value;
+
+            if (doneVarRaw != null && rawVar.Equals(doneVarRaw, StringComparison.OrdinalIgnoreCase))
+                return string.Empty;
+
+            var msVar = NormalizeVar(rawVar, options);
+            knownVars[rawVar] = msVar;
+            var msType = MapMySqlType(m.Groups[2].Value.Trim());
+            var defVal = m.Groups[3].Success ? $" = {TranslateMySqlExpressions(m.Groups[3].Value.Trim(), options, knownVars)}" : "";
+            declarations.Add($"DECLARE {msVar} {msType}{defVal};");
+            return string.Empty;
+        }, RegexOptions.IgnoreCase);
+
+        // 4. Обработчик исключений MySQL -> TRY...CATCH
         string? catchBlockSql = null;
         text = Regex.Replace(text,
             @"DECLARE\s+(?:EXIT|CONTINUE)\s+HANDLER\s+FOR\s+SQLEXCEPTION\s+BEGIN\s*(?:GET\s+DIAGNOSTICS\s+CONDITION\s+1\s+\w+\s*=\s*MESSAGE_TEXT\s*;)?([\s\S]*?)\bEND\s*;",
@@ -227,56 +278,36 @@ public class MySqlToTSqlTranslator : IProgrammabilityTranslator
             },
             RegexOptions.IgnoreCase);
 
-        // 4. Прогоняем одиночные SELECT-запросы внутри процедуры через AST-реврайтер SqlParserCS
-        text = Regex.Replace(text,
-            @"(?m)^(\s*)(SELECT\b[\s\S]*?;)",
-            match =>
-            {
-                var prefixText = text[..match.Index];
-                int lastSemicolon = prefixText.LastIndexOf(';');
-                var currentStatementStart = lastSemicolon >= 0 ? prefixText[(lastSemicolon + 1)..] : prefixText;
-                if (Regex.IsMatch(currentStatementStart, @"\bINSERT\s+INTO\b", RegexOptions.IgnoreCase))
-                    return match.Value;
+        // 5. Транзакции и RESIGNAL
+        text = Regex.Replace(text, @"\bSTART\s+TRANSACTION\s*;", "BEGIN TRANSACTION;", RegexOptions.IgnoreCase);
+        text = Regex.Replace(text, @"\bCOMMIT\s*;", "COMMIT TRANSACTION;", RegexOptions.IgnoreCase);
+        text = Regex.Replace(text, @"\bROLLBACK\s*;", "ROLLBACK TRANSACTION;", RegexOptions.IgnoreCase);
+        text = Regex.Replace(text, @"\bRESIGNAL\s*;", "THROW;", RegexOptions.IgnoreCase);
 
-                var indent = match.Groups[1].Value;
-                var selectStmt = match.Groups[2].Value;
-                if (Regex.IsMatch(selectStmt, @"\bINTO\b", RegexOptions.IgnoreCase))
-                    return match.Value;
+        // 6. Курсорные циклы MySQL -> WHILE @@FETCH_STATUS = 0
+        foreach (var cur in cursors)
+        {
+            var rawCur = cur.Key;
+            var msCur = cur.Value;
 
-                if (SqlAstQueryRewriter.TryRewriteSelectQuery(
-                        selectStmt,
-                        DatabaseEngineType.MySql,
-                        DatabaseEngineType.MsSql,
-                        options,
-                        out var astSelect))
+            text = Regex.Replace(text, $@"\bOPEN\s+`?{Regex.Escape(rawCur)}`?\s*;", $"OPEN {msCur};", RegexOptions.IgnoreCase);
+            text = Regex.Replace(text, $@"\bCLOSE\s+`?{Regex.Escape(rawCur)}`?\s*;", $"CLOSE {msCur};\nDEALLOCATE {msCur};", RegexOptions.IgnoreCase);
+
+            text = Regex.Replace(text,
+                $@"(?:`?([a-zA-Z_]\w*)`?\s*:\s*)?LOOP\s+FETCH\s+`?{Regex.Escape(rawCur)}`?\s+INTO\s+([^;]+);\s*IF\s+[^\r\n]+?\s+THEN\s+LEAVE\s+`?[a-zA-Z_]\w*`?\s*;\s*END\s+IF\s*;([\s\S]*?)\bEND\s+LOOP(?:\s+`?[a-zA-Z_]\w*`?)?\s*;",
+                m =>
                 {
-                    return $"{indent}{astSelect};";
-                }
-
-                return match.Value;
-            },
-            RegexOptions.IgnoreCase);
-
-        // 5. Переводим оставшиеся выражения и заменяем @ErrMsg на ERROR_MESSAGE()
-        text = TranslateMySqlExpressions(text, options);
-        if (catchBlockSql != null)
-        {
-            catchBlockSql = TranslateMySqlExpressions(catchBlockSql, options);
-            catchBlockSql = Regex.Replace(catchBlockSql, @"@ErrMsg\b", "ERROR_MESSAGE()", RegexOptions.IgnoreCase);
-            text = Regex.Replace(text, @"(?m)^\s*DECLARE\s+@ErrMsg\b[^;]*;\s*", "", RegexOptions.IgnoreCase);
+                    var fetchTargets = m.Groups[2].Value.Trim();
+                    var loopInner = m.Groups[3].Value.Trim();
+                    return $"FETCH NEXT FROM {msCur} INTO {fetchTargets};\nWHILE @@FETCH_STATUS = 0\nBEGIN\n{Indent(loopInner)}\n    FETCH NEXT FROM {msCur} INTO {fetchTargets};\nEND;";
+                },
+                RegexOptions.IgnoreCase);
         }
 
-        // Подставляем '#' перед обращениями к временным таблицам в INSERT / SELECT / UPDATE / DELETE
-        foreach (var tmp in tempTables)
-        {
-            text = Regex.Replace(text, $@"(?<!#)\[{Regex.Escape(tmp)}\]", $"#{tmp}", RegexOptions.IgnoreCase);
-        }
-
-        // 6. Циклы WHILE
+        // 7. Циклы WHILE и ветвления IF / ELSEIF / ELSE / END IF;
         text = Regex.Replace(text, @"\bWHILE\s+(.+?)\s+DO\b", "WHILE $1\nBEGIN", RegexOptions.IgnoreCase);
         text = Regex.Replace(text, @"\bEND\s+WHILE\s*;", "END;", RegexOptions.IgnoreCase);
 
-        // 7. Ветвления IF / ELSEIF / ELSE / END IF; (не трогая ELSE внутри CASE ... END!)
         text = Regex.Replace(text, @"\bELSEIF\s+([\s\S]+?)\s+THEN\b", "END\nELSE IF $1\nBEGIN", RegexOptions.IgnoreCase);
         text = Regex.Replace(text, @"\bIF\s+([\s\S]+?)\s+THEN\b", "IF $1\nBEGIN", RegexOptions.IgnoreCase);
         text = Regex.Replace(text, @"\bEND\s+IF\s*;", "END;", RegexOptions.IgnoreCase);
@@ -289,28 +320,68 @@ public class MySqlToTSqlTranslator : IProgrammabilityTranslator
             if (upper == "CASE") { blockStack.Push("CASE"); return token; }
             if (upper == "ELSE")
             {
-                if (blockStack.Count > 0 && blockStack.Peek() == "CASE") return token;
+                if (blockStack.Count != 0 && blockStack.Peek() == "CASE") return token;
                 return "END\nELSE\nBEGIN";
             }
             if (upper == "END")
             {
-                if (blockStack.Count > 0 && blockStack.Peek() == "CASE") blockStack.Pop();
+                if (blockStack.Count != 0 && blockStack.Peek() == "CASE") blockStack.Pop();
                 return token;
             }
             return token;
         }, RegexOptions.IgnoreCase);
+
+        // 8. Переводим выражения, переменные и параметры
+        text = TranslateMySqlExpressions(text, options, knownVars);
+
+        foreach (var kv in knownVars)
+        {
+            var bracketed = _mapper.FormatIdentifier(kv.Key, options);
+            text = text.Replace(bracketed, kv.Value, StringComparison.OrdinalIgnoreCase);
+            text = Regex.Replace(text, $@"\b{Regex.Escape(kv.Key)}\b", kv.Value, RegexOptions.IgnoreCase);
+        }
+
+        // Убираем скобки вокруг имён курсоров, если они обернулись
+        foreach (var msCur in cursors.Values)
+        {
+            text = text.Replace($"[{msCur}]", msCur, StringComparison.OrdinalIgnoreCase);
+        }
+
+        if (catchBlockSql != null)
+        {
+            catchBlockSql = Regex.Replace(catchBlockSql, @"\bROLLBACK\s*;", "IF @@TRANCOUNT > 0 ROLLBACK TRANSACTION;", RegexOptions.IgnoreCase);
+            catchBlockSql = Regex.Replace(catchBlockSql, @"\bRESIGNAL\s*;", "THROW;", RegexOptions.IgnoreCase);
+            catchBlockSql = TranslateMySqlExpressions(catchBlockSql, options, knownVars);
+            foreach (var kv in knownVars)
+            {
+                var bracketed = _mapper.FormatIdentifier(kv.Key, options);
+                catchBlockSql = catchBlockSql.Replace(bracketed, kv.Value, StringComparison.OrdinalIgnoreCase);
+            }
+            catchBlockSql = Regex.Replace(catchBlockSql, @"@ErrMsg\b", "ERROR_MESSAGE()", RegexOptions.IgnoreCase);
+            declarations.RemoveAll(d => d.StartsWith("DECLARE @ErrMsg ", StringComparison.OrdinalIgnoreCase));
+        }
+
+        foreach (var tmp in tempTables)
+        {
+            text = Regex.Replace(text, $@"(?<!#)\[{Regex.Escape(tmp)}\]", $"#{tmp}", RegexOptions.IgnoreCase);
+        }
 
         if (catchBlockSql != null)
         {
             text = $"BEGIN TRY\n{Indent(text.Trim())}\nEND TRY\nBEGIN CATCH\n{Indent(catchBlockSql)}\nEND CATCH;";
         }
 
-        return text.Trim();
+        var resultSb = new StringBuilder();
+        foreach (var decl in declarations)
+            resultSb.AppendLine(decl);
+        resultSb.Append(text.Trim());
+
+        return resultSb.ToString().Trim();
     }
 
-    private string TranslateMySqlExpressions(string sql, MigrationOptions options)
+
+    private string TranslateMySqlExpressions(string sql, MigrationOptions options, Dictionary<string, string>? knownVars = null)
     {
-        // Убираем префикс имени БД `lims`.`table` -> `table`
         sql = Regex.Replace(sql, @"`[^`]+`\.`([^`]+)`", "`$1`");
 
         sql = Regex.Replace(sql, @"\bNOW\s*\(\s*\)", "SYSDATETIME()", RegexOptions.IgnoreCase);
@@ -323,31 +394,116 @@ public class MySqlToTSqlTranslator : IProgrammabilityTranslator
         sql = Regex.Replace(sql, @"\bLOCATE\s*\(\s*([^,]+?)\s*,\s*([^)]+?)\s*\)", "CHARINDEX($1, $2)", RegexOptions.IgnoreCase);
         sql = Regex.Replace(sql, @"\bIF\s*\(\s*([^,]+?)\s*,\s*([^,]+?)\s*,\s*([^)]+?)\s*\)", "IIF($1, $2, $3)", RegexOptions.IgnoreCase);
 
+        // 1. Обрабатываем MySQL UPSERT
+        sql = Regex.Replace(sql,
+            @"\bINSERT\s+INTO\s+`?([a-zA-Z0-9_]+)`?\s*\(([^)]+)\)\s*VALUES\s*\(([\s\S]+?)\)\s*(?:AS\s+`?([a-zA-Z0-9_]+)`?\s*)?ON\s+DUPLICATE\s+KEY\s+UPDATE\s+([\s\S]+?)(?=;|$)",
+            m =>
+            {
+                var rawTbl = m.Groups[1].Value.Trim();
+                var targetTbl = $"[dbo].{_mapper.FormatIdentifier(rawTbl, options)}";
+                var rawCols = m.Groups[2].Value.Split(',').Select(c => c.Trim().Trim('`')).ToList();
+                var msCols = rawCols.Select(c => _mapper.FormatIdentifier(c, options)).ToList();
+                var vals = m.Groups[3].Value.Trim();
+                var rowAlias = m.Groups[4].Success ? m.Groups[4].Value.Trim() : null;
+                var setClause = m.Groups[5].Value.Trim();
+
+                var keyCol = msCols.First();
+
+                var rewrittenSet = Regex.Replace(setClause, @"\bVALUES\s*\(\s*`?([a-zA-Z0-9_]+)`?\s*\)",
+                    vm => $"[Source].{_mapper.FormatIdentifier(vm.Groups[1].Value, options)}", RegexOptions.IgnoreCase);
+
+                if (!string.IsNullOrEmpty(rowAlias))
+                {
+                    rewrittenSet = Regex.Replace(rewrittenSet, $@"`?{Regex.Escape(rowAlias)}`?\.`?([a-zA-Z0-9_]+)`?",
+                        am => $"[Source].{_mapper.FormatIdentifier(am.Groups[1].Value, options)}", RegexOptions.IgnoreCase);
+                }
+
+                rewrittenSet = Regex.Replace(rewrittenSet, $@"`?{Regex.Escape(rawTbl)}`?\.`?([a-zA-Z0-9_]+)`?",
+                    tm => $"[Target].{_mapper.FormatIdentifier(tm.Groups[1].Value, options)}", RegexOptions.IgnoreCase);
+
+                rewrittenSet = Regex.Replace(rewrittenSet, @"`([^`]+)`", cm => _mapper.FormatIdentifier(cm.Groups[1].Value, options));
+
+                var msb = new StringBuilder();
+                msb.AppendLine($"MERGE INTO {targetTbl} AS [Target]");
+                msb.AppendLine($"USING (VALUES ({vals})) AS [Source] ({string.Join(", ", msCols)})");
+                msb.AppendLine($"ON [Target].{keyCol} = [Source].{keyCol}");
+                msb.AppendLine("WHEN MATCHED THEN");
+                msb.AppendLine($"    UPDATE SET {rewrittenSet}");
+                msb.AppendLine("WHEN NOT MATCHED THEN");
+                msb.Append($"    INSERT ({string.Join(", ", msCols)}) VALUES ({string.Join(", ", msCols.Select(c => $"[Source].{c}"))})");
+
+                return msb.ToString();
+            },
+            RegexOptions.IgnoreCase);
+
         sql = Regex.Replace(sql, @"`([^`]+)`", m => _mapper.FormatIdentifier(m.Groups[1].Value, options));
 
-        sql = Regex.Replace(sql, @"('[^']*')|(\[[^\]]+\])|\b(v_[a-z0-9_]+)\b|\b([a-z_][a-z0-9_]*)\b(\s*\()?", m =>
+        sql = Regex.Replace(sql, @"('[^']*')|(\[[^\]]+\])|\b([a-zA-Z_][a-zA-Z0-9_]*)\b(\s*\()?", m =>
         {
             if (m.Groups[1].Success) return m.Groups[1].Value;
             if (m.Groups[2].Success) return m.Groups[2].Value;
-            if (m.Groups[3].Success) return NormalizeVar(m.Groups[3].Value, options);
 
-            var word = m.Groups[4].Value;
-            bool isCall = m.Groups[5].Success;
+            var word = m.Groups[3].Value;
+            bool isCall = m.Groups[4].Success;
+
+            if (!isCall && knownVars != null && knownVars.TryGetValue(word, out var mappedVar))
+                return mappedVar;
+
+            if (!isCall && word.StartsWith("v_", StringComparison.OrdinalIgnoreCase))
+                return NormalizeVar(word, options);
+
             if (SqlKeywords.Contains(word)) return word + (isCall ? "(" : "");
 
             var fmt = options.ConvertIdentifiersToSnakeCase ? _mapper.FormatIdentifier(word, options) : word;
-            return isCall ? $"[dbo].{fmt}(" : fmt;
+
+            var prefix = sql[..m.Index].TrimEnd();
+            bool isAliasAfterAs = Regex.IsMatch(prefix, @"\bAS$", RegexOptions.IgnoreCase);
+
+            return (isCall && !isAliasAfterAs) ? $"[dbo].{fmt}(" : (fmt + (isCall ? "(" : ""));
         });
+
+        // 2. Переводим MySQL UPDATE [Tbl] [AS] [Alias] JOIN ... SET ... [WHERE ...] -> UPDATE [Alias] SET ... FROM [dbo].[Tbl] AS [Alias] JOIN ... [WHERE ...]
+        sql = Regex.Replace(sql,
+            @"\bUPDATE\s+(\[[^\]]+\])\s+(?:AS\s+)?(\[[^\]]+\])\s+((?:INNER\s+|LEFT\s+|RIGHT\s+)?JOIN\s+[\s\S]+?)\s+SET\s+([\s\S]+?)(?:\s+WHERE\s+([\s\S]+?))?(?=;|$)",
+            m =>
+            {
+                var tbl = m.Groups[1].Value;
+                var alias = m.Groups[2].Value;
+                var joins = m.Groups[3].Value.Trim();
+                var setPart = m.Groups[4].Value.Trim();
+                var wherePart = m.Groups[5].Success ? $"\nWHERE {m.Groups[5].Value.Trim()}" : "";
+
+                return $"UPDATE {alias}\nSET {setPart}\nFROM [dbo].{tbl} AS {alias}\n{joins}{wherePart}";
+            },
+            RegexOptions.IgnoreCase);
+
+        // 3. Переводим GROUP_CONCAT(expr [ORDER BY ord] [SEPARATOR 'sep']) -> STRING_AGG(expr, 'sep') [WITHIN GROUP (ORDER BY ord)]
+        sql = Regex.Replace(sql,
+            @"\bGROUP_CONCAT\s*\(\s*([\s\S]+?)(?:\s+ORDER\s+BY\s+([\s\S]+?))?(?:\s+SEPARATOR\s+('[^']*'))?\s*\)",
+            m =>
+            {
+                var expr = m.Groups[1].Value.Trim();
+                var ord = m.Groups[2].Success ? $" WITHIN GROUP (ORDER BY {m.Groups[2].Value.Trim()})" : "";
+                var sep = m.Groups[3].Success ? m.Groups[3].Value : "','";
+                return $"STRING_AGG({expr}, {sep}){ord}";
+            },
+            RegexOptions.IgnoreCase);
+
+        // 4. Переводим GROUP BY col1, col2 WITH ROLLUP -> GROUP BY ROLLUP(col1, col2)
+        sql = Regex.Replace(sql,
+            @"\bGROUP\s+BY\s+([^\r\n;]+?)\s+WITH\s+ROLLUP\b",
+            "GROUP BY ROLLUP($1)",
+            RegexOptions.IgnoreCase);
 
         return sql;
     }
 
-    private List<string> ParseMySqlParams(string raw, MigrationOptions options)
+    private List<string> ParseMySqlParams(string raw, MigrationOptions options, out Dictionary<string, string> paramVars)
     {
         var list = new List<string>();
+        paramVars = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         if (string.IsNullOrWhiteSpace(raw)) return list;
 
-        // Разбиваем по запятым только на верхнем уровне скобок (depth == 0)
         var parts = new List<string>();
         int depth = 0, start = 0;
         for (int i = 0; i != raw.Length; i++)
@@ -369,9 +525,11 @@ public class MySqlToTSqlTranslator : IProgrammabilityTranslator
             if (m.Success)
             {
                 var dir = m.Groups[1].Value.ToUpperInvariant() is "OUT" or "INOUT" ? " OUTPUT" : "";
-                var name = NormalizeVar(m.Groups[2].Value, options);
+                var rawName = m.Groups[2].Value;
+                var msName = NormalizeVar(rawName, options);
+                paramVars[rawName] = msName;
                 var type = MapMySqlType(m.Groups[3].Value.Trim());
-                list.Add($"{name} {type}{dir}");
+                list.Add($"{msName} {type}{dir}");
             }
         }
         return list;

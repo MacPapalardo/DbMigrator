@@ -512,7 +512,7 @@ public static class PlPgSqlNativeAstTranslator
         return ctx.TranslateExpression(rawSql) + ";";
     }
 
-    
+
 
     private static string RenderPerform(JsonElement node, AstCtx ctx)
     {
@@ -675,6 +675,8 @@ public static class PlPgSqlNativeAstTranslator
                 sql = Regex.Replace(sql, @"\(?\s*CURRENT_TIMESTAMP\s+AT\s+TIME\s+ZONE\s+'UTC'\s*\)?", "SYSUTCDATETIME()", RegexOptions.IgnoreCase);
                 sql = Regex.Replace(sql, @"\btimezone\s*\(\s*'UTC'\s*,\s*CURRENT_TIMESTAMP\s*\)", "SYSUTCDATETIME()", RegexOptions.IgnoreCase);
                 sql = Regex.Replace(sql, @"\bCURRENT_TIMESTAMP\b", "SYSDATETIME()", RegexOptions.IgnoreCase);
+                sql = Regex.Replace(sql, @"\bCURRENT_DATE\s*-\s*INTERVAL\s*'(\d+)\s+(year|month|day|hour|minute|second)s?'", "DATEADD($2, -$1, CAST(SYSDATETIME() AS DATE))", RegexOptions.IgnoreCase);
+                sql = Regex.Replace(sql, @"\bCURRENT_DATE\b", "CAST(SYSDATETIME() AS DATE)", RegexOptions.IgnoreCase);
                 sql = Regex.Replace(sql, @"\bCOALESCE\s*\(", "ISNULL(", RegexOptions.IgnoreCase);
                 sql = Regex.Replace(sql, @"\bLENGTH\s*\(", "LEN(", RegexOptions.IgnoreCase);
                 sql = Regex.Replace(sql, @"""?\bSQLERRM\b""?", "ERROR_MESSAGE()", RegexOptions.IgnoreCase);
@@ -684,21 +686,63 @@ public static class PlPgSqlNativeAstTranslator
                 sql = Regex.Replace(sql, @"\bNEW\.", "inserted.", RegexOptions.IgnoreCase);
                 sql = Regex.Replace(sql, @"\bOLD\.", "deleted.", RegexOptions.IgnoreCase);
 
-                // Переводим PostgreSQL DELETE FROM tbl [AS] alias USING other [AS] other_alias WHERE cond -> DELETE alias FROM tbl AS alias INNER JOIN other AS other_alias ON cond
+                // 1. PostgreSQL UPSERT: INSERT INTO tbl (cols) VALUES (vals) ON CONFLICT (keys) DO UPDATE SET ... [WHERE ...] [RETURNING ...] -> MERGE
                 sql = Regex.Replace(sql,
-                    @"\bDELETE\s+FROM\s+((?:\[[^\]]+\]|[a-zA-Z0-9_]+)(?:\.(?:\[[^\]]+\]|[a-zA-Z0-9_]+))?)\s+(?:AS\s+)?(\[[^\]]+\]|[a-zA-Z0-9_]+)\s+USING\s+((?:\[[^\]]+\]|[a-zA-Z0-9_]+)(?:\.(?:\[[^\]]+\]|[a-zA-Z0-9_]+))?)\s+(?:AS\s+)?(\[[^\]]+\]|[a-zA-Z0-9_]+)\s+WHERE\s+([\s\S]+?)(?=;|$)",
-                    "DELETE $2 FROM $1 AS $2 INNER JOIN $3 AS $4 ON $5",
+                    @"\bINSERT\s+INTO\s+((?:\[[^\]]+\]|[a-zA-Z0-9_]+)(?:\.(?:\[[^\]]+\]|[a-zA-Z0-9_]+))?)\s*\(([^)]+)\)\s*VALUES\s*\(([\s\S]+?)\)\s*ON\s+CONFLICT\s*\(([^)]+)\)\s*DO\s+UPDATE\s+SET\s+([\s\S]+?)(?:\s+WHERE\s+([\s\S]+?))?(?:\s+RETURNING\s+([\s\S]+?))?(?=;|$)",
+                    m =>
+                    {
+                        var targetTbl = m.Groups[1].Value.Trim();
+                        var cols = m.Groups[2].Value.Split(',').Select(c => c.Trim()).ToList();
+                        var vals = m.Groups[3].Value.Trim();
+                        var conflictKeys = m.Groups[4].Value.Split(',').Select(k => k.Trim()).ToList();
+                        var setClause = m.Groups[5].Value.Trim();
+                        var whereClause = m.Groups[6].Success ? m.Groups[6].Value.Trim() : null;
+                        var returningClause = m.Groups[7].Success ? m.Groups[7].Value.Trim() : null;
+
+                        var onCond = string.Join(" AND ", conflictKeys.Select(k => $"target.{k} = source.{k}"));
+
+                        // Заменяем EXCLUDED.col -> source.col и ссылки на целевую таблицу -> target.col
+                        var rawTblShort = targetTbl.Contains('.') ? targetTbl[(targetTbl.LastIndexOf('.') + 1)..].Trim('[', ']') : targetTbl.Trim('[', ']');
+                        var snakeTblShort = PostgresTypeMapper.ToSnakeCase(rawTblShort);
+
+                        string RewriteRefs(string expr)
+                        {
+                            var r = Regex.Replace(expr, @"\bEXCLUDED\.", "source.", RegexOptions.IgnoreCase);
+                            r = Regex.Replace(r, $@"(?:\[dbo\]\.)?(?:\[{Regex.Escape(rawTblShort)}\]|{Regex.Escape(rawTblShort)}|{Regex.Escape(snakeTblShort)})\.", "target.", RegexOptions.IgnoreCase);
+                            return r;
+                        }
+
+                        var rewrittenSet = RewriteRefs(setClause);
+                        var matchedHeader = !string.IsNullOrEmpty(whereClause)
+                            ? $"WHEN MATCHED AND ({RewriteRefs(whereClause)}) THEN"
+                            : "WHEN MATCHED THEN";
+
+                        var msb = new StringBuilder();
+                        msb.AppendLine($"MERGE INTO {targetTbl} AS target");
+                        msb.AppendLine($"USING (VALUES ({vals})) AS source ({string.Join(", ", cols)})");
+                        msb.AppendLine($"ON {onCond}");
+                        msb.AppendLine(matchedHeader);
+                        msb.AppendLine($"    UPDATE SET {rewrittenSet}");
+                        msb.AppendLine("WHEN NOT MATCHED THEN");
+                        msb.Append($"    INSERT ({string.Join(", ", cols)}) VALUES ({string.Join(", ", cols.Select(c => $"source.{c}"))})");
+
+                        if (!string.IsNullOrEmpty(returningClause))
+                        {
+                            var outExpr = returningClause;
+                            outExpr = Regex.Replace(outExpr, @"\(\s*xmax\s*=\s*0\s*\)", "CASE WHEN $action = 'INSERT' THEN 1 ELSE 0 END", RegexOptions.IgnoreCase);
+                            foreach (var c in cols)
+                            {
+                                outExpr = Regex.Replace(outExpr, $@"(?<!inserted\.)\b{Regex.Escape(c)}\b", $"inserted.{c}", RegexOptions.IgnoreCase);
+                            }
+                            msb.AppendLine();
+                            msb.Append($"OUTPUT {outExpr}");
+                        }
+
+                        return msb.ToString();
+                    },
                     RegexOptions.IgnoreCase);
 
-                // 1. Переводим CURRENT_DATE - INTERVAL '1 year' / '30 days' -> DATEADD(YEAR, -1, CAST(SYSDATETIME() AS DATE))
-                sql = Regex.Replace(sql,
-                    @"\bCURRENT_DATE\s*-\s*INTERVAL\s*'(\d+)\s+(year|month|day|hour|minute|second)s?'",
-                    "DATEADD($2, -$1, CAST(SYSDATETIME() AS DATE))",
-                    RegexOptions.IgnoreCase);
-                sql = Regex.Replace(sql, @"\bCURRENT_DATE\b", "CAST(SYSDATETIME() AS DATE)", RegexOptions.IgnoreCase);
-
-                // 2. Переводим PostgreSQL WITH cte AS (DELETE FROM src WHERE cond RETURNING c1, c2) INSERT INTO dst (d1, d2, d3) SELECT c1, c2, expr FROM cte
-                // в нативный T-SQL: DELETE FROM src OUTPUT deleted.c1, deleted.c2, expr INTO dst (d1, d2, d3) WHERE cond
+                // 2. PostgreSQL WITH cte AS (DELETE FROM src WHERE cond RETURNING c1, c2) INSERT INTO dst ... -> DELETE FROM src OUTPUT deleted... INTO dst
                 sql = Regex.Replace(sql,
                     @"\bWITH\s+[a-zA-Z_]\w*\s+AS\s*\(\s*DELETE\s+FROM\s+((?:\[[^\]]+\]|[a-zA-Z0-9_]+)(?:\.(?:\[[^\]]+\]|[a-zA-Z0-9_]+))?)\s+WHERE\s+([\s\S]+?)\s+RETURNING\s+([\s\S]+?)\)\s*INSERT\s+INTO\s+((?:\[[^\]]+\]|[a-zA-Z0-9_]+)(?:\.(?:\[[^\]]+\]|[a-zA-Z0-9_]+))?)\s*\(([^)]+)\)\s*SELECT\s+([\s\S]+?)\s+FROM\s+[a-zA-Z_]\w*\s*(?=;|$)",
                     m =>
@@ -709,7 +753,6 @@ public static class PlPgSqlNativeAstTranslator
                         var dstCols = m.Groups[5].Value.Trim();
                         var selectItems = m.Groups[6].Value.Trim();
 
-                        // В списке SELECT заменяем имена возвращаемых колонок на deleted.<col>
                         var retCols = m.Groups[3].Value.Split(',').Select(c => c.Trim()).Where(c => !string.IsNullOrEmpty(c)).ToList();
                         var outputCols = selectItems;
                         foreach (var rc in retCols)
@@ -719,6 +762,12 @@ public static class PlPgSqlNativeAstTranslator
 
                         return $"DELETE FROM {srcTbl}\n    OUTPUT {outputCols}\n    INTO {dstTbl} ({dstCols})\n    WHERE {whereCond}";
                     },
+                    RegexOptions.IgnoreCase);
+
+                // 3. PostgreSQL DELETE FROM tbl [AS] alias USING other [AS] other_alias WHERE cond -> DELETE alias FROM tbl AS alias INNER JOIN other AS other_alias ON cond
+                sql = Regex.Replace(sql,
+                    @"\bDELETE\s+FROM\s+((?:\[[^\]]+\]|[a-zA-Z0-9_]+)(?:\.(?:\[[^\]]+\]|[a-zA-Z0-9_]+))?)\s+(?:AS\s+)?(\[[^\]]+\]|[a-zA-Z0-9_]+)\s+USING\s+((?:\[[^\]]+\]|[a-zA-Z0-9_]+)(?:\.(?:\[[^\]]+\]|[a-zA-Z0-9_]+))?)\s+(?:AS\s+)?(\[[^\]]+\]|[a-zA-Z0-9_]+)\s+WHERE\s+([\s\S]+?)(?=;|$)",
+                    "DELETE $2 FROM $1 AS $2 INNER JOIN $3 AS $4 ON $5",
                     RegexOptions.IgnoreCase);
             }
             else

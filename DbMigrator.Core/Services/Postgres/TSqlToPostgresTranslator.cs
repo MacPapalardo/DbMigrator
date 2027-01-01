@@ -183,7 +183,6 @@ public class TSqlToPostgresTranslator : IProgrammabilityTranslator
         }
 
         // 3. Авто-адаптация Soft-Delete триггера: INSTEAD OF DELETE + UPDATE t SET ... FROM tbl t INNER JOIN deleted d ON t.pk = d.pk
-        bool isSoftDeletePattern = false;
         string returnStatement = "RETURN COALESCE(NEW, OLD);";
 
         var softDeleteMatch = System.Text.RegularExpressions.Regex.Match(bodySql,
@@ -210,8 +209,6 @@ public class TSqlToPostgresTranslator : IProgrammabilityTranslator
                 pgTiming = "BEFORE";
                 returnStatement = "RETURN NULL;";
             }
-
-            isSoftDeletePattern = true;
         }
 
         // 4. Авто-адаптация валидации через JOIN inserted (IF EXISTS (SELECT 1 FROM tbl p INNER JOIN inserted i ON ... WHERE ...))
