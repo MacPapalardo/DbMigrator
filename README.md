@@ -2,7 +2,7 @@
 
 Инструмент для высокоскоростной миграции схем, данных и программных объектов между **MS SQL Server**, **PostgreSQL** и **MySQL**, написанный на **C# (.NET 8)**.
 
-Включает пошаговый графический интерфейс (**Avalonia UI**), консольный раннер для автоматизации (**Spectre.Console**) и интерактивную песочницу для тестирования SQL-трансляторов (**DbMigrator.Sandbox**).
+Включает пошаговый графический интерфейс (**Avalonia UI**), консольный раннер для автоматизации (**Spectre.Console**) и пакетную песочницу для регрессионного тестирования SQL-трансляторов (**DbMigrator.Sandbox**).
 
 ---
 
@@ -27,8 +27,8 @@
 - **Многоуровневая AST-трансляция и валидация SQL (`VIEW`, `FUNCTION`, `PROCEDURE`, `TRIGGER`):**
   - **MS SQL (`ScriptDom`):** официальный AST-парсер Microsoft (`TSql160Parser`) для разбора T-SQL и валидации сгенерированного кода.
   - **PostgreSQL (`Npgquery` / `libpg_query`):** нативный C-парсер ядра PostgreSQL для рекурсивного разбора процедурного JSON-AST (`PL/pgSQL`) и предварительной проверки синтаксиса перед накаткой.
-  - **Сложные запросы (`SqlParserCS`):** AST-реврайтер декларативных запросов (CTE `WITH`, подзапросы, оконные функции `OVER`, `CASE`, `JOIN`) между диалектами.
-  - Безопасная обработка: объекты со специфичными конструкциями, не имеющими прямого аналога в целевой СУБД, не прерывают миграцию и сохраняются в отчёт `manual_review_objects.sql`.
+  - **Рекурсивный AST-реврайтер запросов (`SqlParserCS`):** прямой рендеринг узлов декларативных запросов между диалектами — CTE `WITH` / `WITH RECURSIVE`, подзапросы, оконные функции (`OVER`, `PARTITION BY`, `ROWS BETWEEN`), условная агрегация (`FILTER (WHERE ...)` ➔ `CASE WHEN`), `GROUP_CONCAT` ➔ `STRING_AGG`, `WITH ROLLUP` ➔ `ROLLUP(...)`, функции дат (`DATE_TRUNC`, `DATE_ADD`, `DATE_SUB`, `TIMESTAMPDIFF`, `DATE_FORMAT`), `TOP` / `LIMIT` и `JOIN`.
+  - **Безопасная обработка и диагностика:** объекты со специфичными конструкциями, не имеющими прямого аналога в целевой СУБД (`JSON_TABLE`, `JSONB`, `PREPARE`, `SAVEPOINT`, `DECLARE HANDLER FOR <errno>`, сессионные переменные `@var` и мета-переменные триггеров `TG_OP`), не прерывают миграцию и сохраняются в отчёт `manual_review_objects.sql` с подробным описанием причины и рекомендациями по адаптации.
 
 ---
 
@@ -39,7 +39,7 @@ DbMigrator/
 ├── DbMigrator.Core/       # Ядро: провайдеры СУБД (MsSql, Postgres, MySql), DDL, Bulk-загрузчики, AST-трансляторы
 ├── DbMigrator.Desktop/    # Графический 5-шаговый Мастер (Avalonia UI 11 + MVVM)
 ├── DbMigrator.Cli/        # Консольный раннер для CI/CD и автоматизации (Spectre.Console)
-└── DbMigrator.Sandbox/    # Интерактивный тестер SQL-трансляторов и AST без подключения к БД
+└── DbMigrator.Sandbox/    # Пакетный тестер SQL-трансляторов и AST по папке TestCases/ без подключения к БД
 ```
 
 ---
@@ -47,7 +47,7 @@ DbMigrator/
 ## Быстрый старт
 
 ### Требования
-- [.NET 8 SDK](https://microsoft.com)
+- [.NET 8 SDK](https://microsoft.com ".NET 8 SDK")
 
 ### 1. Графический Мастер (Desktop)
 ```bash
@@ -64,12 +64,14 @@ dotnet run --project DbMigrator.Cli -- --init
 dotnet run --project DbMigrator.Cli -- --config migration.json
 ```
 
-### 3. Тестовая песочница трансляторов (Sandbox)
-Для быстрой проверки конвертации произвольных SQL-запросов, функций и процедур без разворачивания баз данных:
+### 3. Пакетная тестовая песочница трансляторов (Sandbox)
+Для быстрой регрессионной проверки конвертации наборов SQL-запросов, представлений, функций, процедур и триггеров без разворачивания баз данных:
 ```bash
 dotnet run --project DbMigrator.Sandbox
 ```
-При запуске создаётся файл `input.sql`. Вставьте в него тестируемый SQL-код, выберите направление (`0` — MS SQL, `1` — PostgreSQL, `2` — MySQL): валидный результат выведется в консоль, а при наличии ошибок автоматически откроется файл `manual_review_objects.sql`.
+При первом запуске рядом с исполняемым файлом автоматически создаются папки `TestCases/` и `Results/`:
+- Поместите `.sql`-файлы в папку `TestCases/`, указав исходную СУБД в префиксе имени файла (`mssql_*.sql`, `pg_*.sql`, `mysql_*.sql`) или в первой строке (`-- dialect: mssql | pg | mysql`).
+- Песочница автоматически прогонит все файлы во все целевые диалекты, проверит результат нативными парсерами (`ScriptDom` и `libpg_query`), сохранит сгенерированные скрипты в `Results/` и выведет сводный отчёт `manual_review_objects.sql` для объектов, требующих ручной доработки.
 
 ---
 
@@ -110,8 +112,8 @@ dotnet run --project DbMigrator.Sandbox
     "MaxParallelTables": 4,
     "SchemaOnly": false
   },
-  "IncludeTables":,
-  "ExcludeTables":,
+  "IncludeTables": [],
+  "ExcludeTables": [],
   "MigrateProgrammables": true,
   "OutputReportDirectory": "./MigrationReports"
 }
@@ -136,7 +138,6 @@ dotnet run --project DbMigrator.Sandbox
 - **`OutputReportDirectory`** — папка для сохранения файла `manual_review_objects.sql`.
 
 ---
-
 ## Публикация автономной сборки (Windows x64)
 
 ```bash
